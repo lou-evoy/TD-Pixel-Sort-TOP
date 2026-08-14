@@ -3,6 +3,11 @@
 A real pixel sorting algorithm TOP that reorders the pixels along each scanline — row or column — by a per-pixel key, entirely on the GPU. 
 The sort style is chosen from a drop-down menu and shaped by a single Amount slider.
 
+**Inputs:** `1` image (required) · `2` depth map (optional) · `3` mask (optional).
+Depth and mask restrict *where* the sort happens — compare depth with Less / Greater /
+Equal / Range, and threshold the mask — while **Confine To Region** decides whether the
+sort stays inside that region or opens there and runs on to the end of each line.
+
 ## Demo
 
 https://github.com/user-attachments/assets/e16e8717-a8f1-4a37-8321-80c77a578f76

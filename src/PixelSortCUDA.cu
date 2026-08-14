@@ -154,12 +154,37 @@ static __host__ __device__ __forceinline__ uint32_t hash2(uint32_t a, uint32_t b
 
 // --------------------------------- kernels ----------------------------------
 
+// Per-pixel flag bits produced by ingest.
+static constexpr uint8_t FLAG_ELIGIBLE = 1u;  // passes the Sort Mode's own gate
+static constexpr uint8_t FLAG_REGION   = 2u;  // passes depth + mask (all 1 when unwired)
+
+// Depth test against the aux depth texture. No texture / Off => everything passes.
+static __device__ __forceinline__ bool depthPasses(
+    const auxtex::AuxTex& t, DepthCompare cmp, Channel chan,
+    float value, float tol, float lo, float hi, int x, int y, int W, int H)
+{
+    if (t.surf == 0 || cmp == DepthCompare::Off) return true;
+    float d = channelValue(auxtex::auxSample(t, x, y, W, H), chan);
+    switch (cmp)
+    {
+        case DepthCompare::Less:    return d <  value;
+        case DepthCompare::Greater: return d >  value;
+        case DepthCompare::Equal:   return fabsf(d - value) <= tol;
+        case DepthCompare::Range:   return (d >= lo) && (d <= hi);
+        default:                    return true;
+    }
+}
+
 // 1. Read every pixel into linear line-order memory, quantize its sort key, and
-//    compute eligibility (threshold mask AND, for Reveal modes, a key cutoff).
+//    compute eligibility (the Sort Mode's own gate) plus region membership
+//    (depth comparison AND mask threshold).
 __global__ void ingestKernel(
     cudaSurfaceObject_t inSurf, int width, int height, Axis axis, bool bgra,
     Channel sortKey, Mode mode, uint32_t revealThresh,
-    uint32_t* __restrict__ vals, uint16_t* __restrict__ skey, uint8_t* __restrict__ sortable)
+    auxtex::AuxTex depthTex, DepthCompare depthCmp, Channel depthChan,
+    float depthValue, float depthTol, float depthMin, float depthMax,
+    auxtex::AuxTex maskTex, float maskThreshold,
+    uint32_t* __restrict__ vals, uint16_t* __restrict__ skey, uint8_t* __restrict__ flags)
 {
     int N = width * height;
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < N; k += gridDim.x * blockDim.x)
@@ -185,8 +210,51 @@ __global__ void ingestKernel(
         if (mode == Mode::RevealDark)        s = (kq <= revealThresh);
         else if (mode == Mode::RevealBright) s = (kq >= (KEY_QUANT_MAX - revealThresh));
 
-        sortable[k] = s ? 1u : 0u;
+        bool inRegion = depthPasses(depthTex, depthCmp, depthChan,
+                                    depthValue, depthTol, depthMin, depthMax, x, y, width, height);
+        if (inRegion && maskTex.surf != 0)
+            inRegion = auxtex::auxMaskValue(
+                           auxtex::auxSample(maskTex, x, y, width, height)) > maskThreshold;
+
+        flags[k] = (s ? FLAG_ELIGIBLE : 0u) | (inRegion ? FLAG_REGION : 0u);
     }
+}
+
+// 1b. Bleed mode only: first in-region position per line. The sortable run then spans
+//     [firstRegionPos, end of line), so region content sorts outward past the region's
+//     edge instead of being trapped inside it. Lines with no region pixel get L, which
+//     no position satisfies, leaving those lines untouched.
+__global__ void lineFirstRegionKernel(
+    const uint8_t* __restrict__ flags, int L, int M, uint32_t* __restrict__ lineFirst)
+{
+    int line = blockIdx.x;
+    if (line >= M) return;
+
+    __shared__ uint32_t sFirst;
+    if (threadIdx.x == 0) sFirst = 0xffffffffu;
+    __syncthreads();
+
+    uint32_t local = 0xffffffffu;
+    for (int pos = threadIdx.x; pos < L; pos += blockDim.x)
+    {
+        if (flags[(size_t)line * L + pos] & FLAG_REGION) { local = (uint32_t)pos; break; }
+    }
+    atomicMin(&sFirst, local);
+    __syncthreads();
+
+    if (threadIdx.x == 0)
+        lineFirst[line] = (sFirst == 0xffffffffu) ? (uint32_t)L : sFirst;
+}
+
+// Effective sortability. lineFirst == nullptr means "confine" (or no region at all):
+// the pixel must sit inside the region itself. Otherwise the run opens at the line's
+// first region pixel and stays open to the end of the line.
+static __device__ __forceinline__ bool effectiveSortable(
+    uint8_t f, int pos, int line, const uint32_t* __restrict__ lineFirst)
+{
+    if (!(f & FLAG_ELIGIBLE)) return false;
+    if (lineFirst == nullptr) return (f & FLAG_REGION) != 0u;
+    return (uint32_t)pos >= lineFirst[line];
 }
 
 // 2. Emit ScanElem per k. A "reset" starts a new interval; the inclusive scan then
@@ -195,9 +263,10 @@ __global__ void ingestKernel(
 //    as singletons and runs never cross), and — inside a sortable run — wherever the
 //    selected Mode introduces an interval break.
 __global__ void buildScanKernel(
-    const uint8_t* __restrict__ sortable, const uint16_t* __restrict__ skey,
+    const uint8_t* __restrict__ flags, const uint16_t* __restrict__ skey,
     int width, int height, Axis axis, Mode mode, uint32_t seedU32,
-    uint32_t breakProbU32, uint32_t edgeThresh, uint32_t* __restrict__ scan)
+    uint32_t breakProbU32, uint32_t edgeThresh,
+    const uint32_t* __restrict__ lineFirst, uint32_t* __restrict__ scan)
 {
     int N = width * height;
     int L = (axis == Axis::Horizontal) ? width : height;
@@ -205,8 +274,9 @@ __global__ void buildScanKernel(
     {
         int line = k / L;
         int pos  = k - line * L;
-        bool prevSortable = (pos > 0) && (sortable[k - 1] != 0u);
-        bool reset = (pos == 0) || (sortable[k] == 0u) || !prevSortable;
+        bool thisSortable = effectiveSortable(flags[k], pos, line, lineFirst);
+        bool prevSortable = (pos > 0) && effectiveSortable(flags[k - 1], pos - 1, line, lineFirst);
+        bool reset = (pos == 0) || !thisSortable || !prevSortable;
 
         if (!reset)  // strictly inside a sortable run: apply the mode's interval break
         {
@@ -327,7 +397,8 @@ PixelSorter::~PixelSorter()
 void PixelSorter::freeAll()
 {
     cudaFree(mySortKey);   mySortKey   = nullptr;
-    cudaFree(mySortable);  mySortable  = nullptr;
+    cudaFree(myFlags);     myFlags     = nullptr;
+    cudaFree(myLineFirst); myLineFirst = nullptr;
     cudaFree(myScan);      myScan      = nullptr;
     cudaFree(myKeys);      myKeys      = nullptr;
     cudaFree(myKeysAlt);   myKeysAlt   = nullptr;
@@ -348,8 +419,10 @@ cudaError_t PixelSorter::ensureCapacity(int width, int height, const char** outE
     freeAll();
 
     PS_CUDA_RETURN(cudaMalloc(&mySortKey,  N * sizeof(uint16_t)),           outError);
-    PS_CUDA_RETURN(cudaMalloc(&mySortable, N * sizeof(uint8_t)),            outError);
+    PS_CUDA_RETURN(cudaMalloc(&myFlags,    N * sizeof(uint8_t)),            outError);
     PS_CUDA_RETURN(cudaMalloc(&myScan,     N * sizeof(uint32_t)),           outError);
+    // One entry per line; kMaxDim covers either axis at any supported resolution (32 KB).
+    PS_CUDA_RETURN(cudaMalloc(&myLineFirst, kMaxDim * sizeof(uint32_t)),    outError);
     PS_CUDA_RETURN(cudaMalloc(&myKeys,     N * sizeof(unsigned long long)), outError);
     PS_CUDA_RETURN(cudaMalloc(&myKeysAlt,  N * sizeof(unsigned long long)), outError);
     PS_CUDA_RETURN(cudaMalloc(&myVals,     N * sizeof(uint32_t)),           outError);
@@ -422,26 +495,47 @@ cudaError_t PixelSorter::process(
     const uint32_t breakProbU32 = (uint32_t)(pBreak * 4294967295.0);
     const uint32_t seedU32 = hashU32((uint32_t)(p.seed * 1000.0f + 0.5f));
 
-    // Intervals (hence a per-pixel blockStart) only arise from reveal eligibility or
-    // the Random/Edges break rules. When none apply, every line is a single run
-    // starting at 0, so we skip the scan entirely and pass a null scan to buildKeys
+    // A depth comparison or a mask restricts which pixels take part, so the region acts
+    // exactly like reveal eligibility: it breaks each line into intervals.
+    const bool regionActive =
+           (p.depthTex.surf != 0 && p.depthCompare != DepthCompare::Off)
+        || (p.maskTex.surf  != 0);
+
+    // Intervals (hence a per-pixel blockStart) only arise from reveal eligibility, the
+    // Random/Edges break rules, or region gating. When none apply, every line is a single
+    // run starting at 0, so we skip the scan entirely and pass a null scan to buildKeys
     // (blockStart == 0).
     const bool needScan =
            p.mode == Mode::RevealDark || p.mode == Mode::RevealBright
-        || p.mode == Mode::Random     || p.mode == Mode::Edges;
+        || p.mode == Mode::Random     || p.mode == Mode::Edges
+        || regionActive;
 
     ingestKernel<<<grid, BS, 0, stream>>>(
         inSurf, W, H, p.axis, p.bgra,
         p.sortKey, p.mode, revealThresh,
-        myVals, mySortKey, mySortable);
+        p.depthTex, p.depthCompare, p.depthChannel,
+        p.depthValue, p.depthTol, p.depthMin, p.depthMax,
+        p.maskTex, p.maskThreshold,
+        myVals, mySortKey, myFlags);
     PS_CUDA_CHECK_LAUNCH(outError);
+
+    // Bleed: open each line's run at its first region pixel (confine keeps the run inside
+    // the region instead, which effectiveSortable() handles with a null lineFirst).
+    const uint32_t* lineFirstForScan = nullptr;
+    if (regionActive && !p.confine)
+    {
+        const int M = (p.axis == Axis::Horizontal) ? H : W;
+        lineFirstRegionKernel<<<M, 256, 0, stream>>>(myFlags, L, M, myLineFirst);
+        PS_CUDA_CHECK_LAUNCH(outError);
+        lineFirstForScan = myLineFirst;
+    }
 
     const uint32_t* scanForKeys = nullptr;
     if (needScan)
     {
         buildScanKernel<<<grid, BS, 0, stream>>>(
-            mySortable, mySortKey, W, H, p.axis, p.mode, seedU32,
-            breakProbU32, edgeThresh, myScan);
+            myFlags, mySortKey, W, H, p.axis, p.mode, seedU32,
+            breakProbU32, edgeThresh, lineFirstForScan, myScan);
         PS_CUDA_CHECK_LAUNCH(outError);
 
         // In-place inclusive scan: propagate each interval's start position (blockStart).

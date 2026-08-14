@@ -4,6 +4,7 @@
 #define PIXELSORT_CUDA_H
 
 #include "cuda_runtime.h"
+#include "AuxInput.h"
 #include <cstdint>
 
 namespace pixelsort {
@@ -54,6 +55,16 @@ enum class Mode : int32_t
     Melt         = 5,
 };
 
+// how the depth input (input 2) gates the effect; values MUST match the menu order
+enum class DepthCompare : int32_t
+{
+    Off      = 0,
+    Less     = 1,   // depth <  value
+    Greater  = 2,   // depth >  value
+    Equal    = 3,   // |depth - value| <= tolerance
+    Range    = 4,   // rangeMin <= depth <= rangeMax
+};
+
 // per-frame params, gathered host-side before CUDA work
 struct Params
 {
@@ -70,6 +81,27 @@ struct Params
 
     // Random mode seed; animate for evolving randomness
     float    seed            = 0.0f;
+
+    // --- region gating: depth (input 2) AND mask (input 3) ---
+    // Both are optional. A pixel is "in region" when it passes the depth comparison and
+    // the mask threshold; unconnected inputs pass everything, so the node is unchanged
+    // from v1 when nothing is wired in.
+    DepthCompare depthCompare = DepthCompare::Off;
+    Channel      depthChannel = Channel::Red;   // depth maps usually carry depth in R
+    float        depthValue   = 0.5f;           // Less / Greater / Equal
+    float        depthTol     = 0.05f;          // Equal
+    float        depthMin     = 0.4f;           // Range
+    float        depthMax     = 0.6f;           // Range
+    float        maskThreshold = 0.5f;
+
+    // false (default): the effect escapes the region — each line sorts from its first
+    //   in-region pixel to the end of the line, so region content bleeds outward.
+    // true: the effect is clipped to the region; pixels never leave their region span
+    //   and everything outside is untouched.
+    bool         confine      = false;
+
+    auxtex::AuxTex depthTex;   // surf == 0 => not connected
+    auxtex::AuxTex maskTex;
 
     // BGRA8 vs RGBA8; only affects R/G/B channel mapping for the key, bytes moved verbatim
     bool     bgra            = true;
@@ -106,8 +138,10 @@ private:
 
     // per-pixel line-order scratch; payload is the packed color itself
     uint16_t*               mySortKey    = nullptr;   // [N] quantized sort key
-    uint8_t*                mySortable   = nullptr;   // [N] 1 if in sort
+    uint8_t*                myFlags      = nullptr;   // [N] bit0 = mode-eligible, bit1 = in region
     uint32_t*               myScan       = nullptr;   // [N] packed (pos|reset)
+    // [lines] first in-region position per line (bleed mode); kMaxDim entries, ~32 KB
+    uint32_t*               myLineFirst  = nullptr;
 
     unsigned long long*     myKeys       = nullptr;   // [N] composite keys (in)
     unsigned long long*     myKeysAlt    = nullptr;   // [N] (out)
