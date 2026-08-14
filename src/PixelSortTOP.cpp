@@ -8,7 +8,7 @@
 #include <algorithm>
 
 // keep in sync with customOPInfo.major/minorVersion below
-static const char* kVersion = "2.1.1";
+static const char* kVersion = "2.2.0";
 
 extern "C"
 {
@@ -33,7 +33,7 @@ FillTOPPluginInfo(TOP_PluginInfo* info)
     info->customOPInfo.maxInputs = 3;
 
     info->customOPInfo.majorVersion = 2;
-    info->customOPInfo.minorVersion = 1;
+    info->customOPInfo.minorVersion = 2;
 }
 
 DLLEXPORT TOP_CPlusPlusBase*
@@ -259,7 +259,8 @@ PixelSortTOP::getErrorString(OP_String* error, void*)
 }
 
 // Info CHOP: how each optional aux input was read this cook.
-//   0 = not connected, 1 = zero-copy CUDA array, 2 = download fallback, 3 = failed
+//   0 = not connected, 1 = zero-copy CUDA array, 2 = download fallback,
+//   3 = reused last staged frame, 4 = failed, 5 = cached (input did not recook)
 int32_t
 PixelSortTOP::getNumInfoCHOPChans(void*)
 {
