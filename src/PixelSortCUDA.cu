@@ -37,17 +37,41 @@ namespace pixelsort {
 //
 // 13 bits => values up to 8192 for lineIndex / blockStart (==kMaxDim).
 // 16 bits => 65536 quantization levels for the sort field.
-static constexpr int BITS_KEY  = 16; static constexpr int SHIFT_KEY  = 0;
-static constexpr int BITS_RUN  = 13; static constexpr int SHIFT_RUN  = 16;
-static constexpr int BITS_LINE = 13; static constexpr int SHIFT_LINE = 29;
-static constexpr int END_BIT   = SHIFT_LINE + BITS_LINE; // 42
+// The line/run fields are only as wide as THIS frame needs, not as wide as the 8192-pixel
+// worst case: blockStart < L and lineIndex < M, so 11 bits each suffice at 1080p rather
+// than 13. Radix sort cost is proportional to the number of 8-bit digit passes over
+// end_bit, so trimming the key trims the dominant stage of the pipeline — measured on an
+// RTX 5060: 1080p 42 bits 1.03 ms -> 38 bits 0.84 ms, 4K 42 bits 4.57 ms -> 40 bits 3.68 ms.
+// Field ORDER is unchanged (line, then run, then key) so the sort result is identical.
+static constexpr int BITS_KEY = 16; static constexpr int SHIFT_KEY = 0;
 static constexpr uint32_t KEY_QUANT_MAX = (1u << BITS_KEY) - 1u; // 65535
+// Widest possible key, used only to size CUB's temp storage so one allocation covers
+// every resolution the node may be handed later.
+static constexpr int MAX_END_BIT = BITS_KEY + 13 + 13; // 42
 
-static_assert(SHIFT_KEY + BITS_KEY  <= SHIFT_RUN,  "key/run fields overlap");
-static_assert(SHIFT_RUN + BITS_RUN  <= SHIFT_LINE, "run/line fields overlap");
-static_assert(SHIFT_LINE + BITS_LINE <= 64,        "composite key exceeds 64 bits");
-static_assert((1 << BITS_LINE) >= kMaxDim, "BITS_LINE too small for kMaxDim");
-static_assert((1 << BITS_RUN)  >= kMaxDim, "BITS_RUN too small for kMaxDim");
+// Bits needed to hold values 0..n-1.
+static inline int bitsFor(int n)
+{
+    int b = 1;
+    while ((1 << b) < n) ++b;
+    return b;
+}
+
+// Runtime field layout for one frame.
+struct KeyLayout
+{
+    int shiftRun;
+    int shiftLine;
+    int endBit;
+};
+static inline KeyLayout keyLayout(int L, int M)
+{
+    KeyLayout k;
+    k.shiftRun  = SHIFT_KEY + BITS_KEY;
+    k.shiftLine = k.shiftRun + bitsFor(L);      // blockStart in [0, L)
+    k.endBit    = k.shiftLine + bitsFor(M);     // lineIndex  in [0, M)
+    return k;
+}
 
 // ------------------------------ scan element --------------------------------
 // Run-start scan, packed into one uint32 (4 bytes, half the memory traffic of a
@@ -313,7 +337,7 @@ __global__ void buildScanKernel(
 __global__ void buildKeysKernel(
     const uint16_t* __restrict__ skey, const uint32_t* __restrict__ scan,
     int width, int height, Axis axis, Order order, Mode mode, float amount,
-    float posScale, unsigned long long* __restrict__ keys)
+    float posScale, int shiftRun, int shiftLine, unsigned long long* __restrict__ keys)
 {
     int N = width * height;
     int L = (axis == Axis::Horizontal) ? width : height;
@@ -339,8 +363,8 @@ __global__ void buildKeysKernel(
         }
 
         keys[k] =
-              ((unsigned long long)line       << SHIFT_LINE)
-            | ((unsigned long long)blockStart << SHIFT_RUN)
+              ((unsigned long long)line       << shiftLine)
+            | ((unsigned long long)blockStart << shiftRun)
             | ((unsigned long long)field      << SHIFT_KEY);
     }
 }
@@ -433,9 +457,11 @@ cudaError_t PixelSorter::ensureCapacity(int width, int height, const char** outE
     size_t scanBytes = 0, sortBytes = 0;
     PS_CUDA_RETURN(cub::DeviceScan::InclusiveScan(
         nullptr, scanBytes, myScan, myScan, RunStartOp(), (int)N), outError);
+    // Size for the widest key any resolution could need, so the per-frame layout can
+    // shrink end_bit freely without ever outgrowing this allocation.
     PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
         nullptr, sortBytes, myKeys, myKeysAlt, myVals, myValsAlt,
-        (int)N, 0, END_BIT), outError);
+        (int)N, 0, MAX_END_BIT), outError);
 
     myCubTempBytes = std::max(scanBytes, sortBytes);
     PS_CUDA_RETURN(cudaMalloc(&myCubTemp, myCubTempBytes), outError);
@@ -545,14 +571,17 @@ cudaError_t PixelSorter::process(
         scanForKeys = myScan;
     }
 
+    // Key fields sized to this frame: fewer bits => fewer radix passes.
+    const KeyLayout kl = keyLayout(L, (p.axis == Axis::Horizontal) ? H : W);
+
     buildKeysKernel<<<grid, BS, 0, stream>>>(
         mySortKey, scanForKeys, W, H, p.axis, p.order, p.mode, amount,
-        posScale, myKeys);
+        posScale, kl.shiftRun, kl.shiftLine, myKeys);
     PS_CUDA_CHECK_LAUNCH(outError);
 
     PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
         myCubTemp, myCubTempBytes, myKeys, myKeysAlt, myVals, myValsAlt,
-        N, 0, END_BIT, stream), outError);
+        N, 0, kl.endBit, stream), outError);
 
     gatherKernel<<<grid, BS, 0, stream>>>(
         myValsAlt, outSurf, W, H, p.axis);
