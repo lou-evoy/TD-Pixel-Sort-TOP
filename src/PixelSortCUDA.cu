@@ -163,7 +163,7 @@ static __device__ __forceinline__ bool depthPasses(
     const auxtex::AuxTex& t, DepthCompare cmp, Channel chan,
     float value, float tol, float lo, float hi, int x, int y, int W, int H)
 {
-    if (t.surf == 0 || cmp == DepthCompare::Off) return true;
+    if (t.tex == 0 || cmp == DepthCompare::Off) return true;
     float d = channelValue(auxtex::auxSample(t, x, y, W, H), chan);
     switch (cmp)
     {
@@ -212,7 +212,7 @@ __global__ void ingestKernel(
 
         bool inRegion = depthPasses(depthTex, depthCmp, depthChan,
                                     depthValue, depthTol, depthMin, depthMax, x, y, width, height);
-        if (inRegion && maskTex.surf != 0)
+        if (inRegion && maskTex.tex != 0)
             inRegion = auxtex::auxMaskValue(
                            auxtex::auxSample(maskTex, x, y, width, height)) > maskThreshold;
 
@@ -498,8 +498,8 @@ cudaError_t PixelSorter::process(
     // A depth comparison or a mask restricts which pixels take part, so the region acts
     // exactly like reveal eligibility: it breaks each line into intervals.
     const bool regionActive =
-           (p.depthTex.surf != 0 && p.depthCompare != DepthCompare::Off)
-        || (p.maskTex.surf  != 0);
+           (p.depthTex.tex != 0 && p.depthCompare != DepthCompare::Off)
+        || (p.maskTex.tex  != 0);
 
     // Intervals (hence a per-pixel blockStart) only arise from reveal eligibility, the
     // Random/Edges break rules, or region gating. When none apply, every line is a single
