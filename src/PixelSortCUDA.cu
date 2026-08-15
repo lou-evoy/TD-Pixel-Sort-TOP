@@ -337,7 +337,8 @@ __global__ void buildScanKernel(
 __global__ void buildKeysKernel(
     const uint16_t* __restrict__ skey, const uint32_t* __restrict__ scan,
     int width, int height, Axis axis, Order order, Mode mode, float amount,
-    float posScale, int shiftRun, int shiftLine, unsigned long long* __restrict__ keys)
+    float posScale, int shiftRun, int shiftLine,
+    const uint32_t* __restrict__ lineFirstAnalytic, unsigned long long* __restrict__ keys)
 {
     int N = width * height;
     int L = (axis == Axis::Horizontal) ? width : height;
@@ -345,7 +346,23 @@ __global__ void buildKeysKernel(
     {
         int line = k / L;
         int pos  = k - line * L;
-        uint32_t blockStart = scan ? (scan[k] & 0x7fffffffu) : 0u;
+
+        // blockStart normally comes from the run-start scan. In bleed mode with a region
+        // and a Sort Mode that adds no interval breaks of its own (Full / Melt), the run
+        // structure is fully known without scanning: every pixel from the line's first
+        // in-region pixel onward belongs to one run that starts there, and everything
+        // before it is a pinned singleton. Deriving it here lets process() skip both the
+        // buildScan pass and the CUB scan — the work V1 never had to do.
+        uint32_t blockStart;
+        if (lineFirstAnalytic)
+        {
+            const uint32_t lf = lineFirstAnalytic[line];
+            blockStart = ((uint32_t)pos >= lf) ? lf : (uint32_t)pos;
+        }
+        else
+        {
+            blockStart = scan ? (scan[k] & 0x7fffffffu) : 0u;
+        }
 
         uint32_t sf = skey[k];
         if (order == Order::Descending) sf = KEY_QUANT_MAX - sf; // reverse within-interval only
@@ -527,14 +544,23 @@ cudaError_t PixelSorter::process(
            (p.depthTex.tex != 0 && p.depthCompare != DepthCompare::Off)
         || (p.maskTex.tex  != 0);
 
+    // Does the Sort Mode itself introduce interval breaks inside a run?
+    const bool modeBreaksRuns =
+           p.mode == Mode::RevealDark || p.mode == Mode::RevealBright
+        || p.mode == Mode::Random     || p.mode == Mode::Edges;
+
+    // Bleed + a region + a mode that adds no breaks of its own => the run layout is known
+    // in closed form (one run from the line's first in-region pixel to the end, pinned
+    // singletons before it), so buildKeys can derive blockStart directly and both the
+    // buildScan pass and the CUB scan are skipped. This is what keeps a masked cook from
+    // costing more than a V1 cook in Full/Melt, where V1 ran no scan at all.
+    const bool analyticBlockStart = regionActive && !p.confine && !modeBreaksRuns;
+
     // Intervals (hence a per-pixel blockStart) only arise from reveal eligibility, the
     // Random/Edges break rules, or region gating. When none apply, every line is a single
     // run starting at 0, so we skip the scan entirely and pass a null scan to buildKeys
     // (blockStart == 0).
-    const bool needScan =
-           p.mode == Mode::RevealDark || p.mode == Mode::RevealBright
-        || p.mode == Mode::Random     || p.mode == Mode::Edges
-        || regionActive;
+    const bool needScan = modeBreaksRuns || (regionActive && !analyticBlockStart);
 
     ingestKernel<<<grid, BS, 0, stream>>>(
         inSurf, W, H, p.axis, p.bgra,
@@ -576,7 +602,8 @@ cudaError_t PixelSorter::process(
 
     buildKeysKernel<<<grid, BS, 0, stream>>>(
         mySortKey, scanForKeys, W, H, p.axis, p.order, p.mode, amount,
-        posScale, kl.shiftRun, kl.shiftLine, myKeys);
+        posScale, kl.shiftRun, kl.shiftLine,
+        analyticBlockStart ? myLineFirst : nullptr, myKeys);
     PS_CUDA_CHECK_LAUNCH(outError);
 
     PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
