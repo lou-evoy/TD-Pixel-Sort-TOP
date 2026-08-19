@@ -1,14 +1,19 @@
-/* Pixel Sort TOP — TD SDK glue.
- * mirrors the CudaTOP sample (Samples/CPlusPlus/CudaTOP).
+/* Pixel Sort TOP — TouchDesigner SDK glue.
+ * Mirrors the CudaTOP sample (Samples/CPlusPlus/CudaTOP).
+ *
+ * ONE image input. The optional depth map and mask are taken from the "Depth TOP" and
+ * "Mask TOP" parameters, not from input connectors — see the note above requestPar() in
+ * AuxSource.h for why that is not a stylistic choice.
  */
 #include "PixelSortTOP.h"
 
 #include <cassert>
 #include <cstdio>
 #include <algorithm>
+#include <cmath>
 
 // keep in sync with customOPInfo.major/minorVersion below
-static const char* kVersion = "2.5.0";
+static const char* kVersion = "3.0.0";
 
 extern "C"
 {
@@ -28,12 +33,14 @@ FillTOPPluginInfo(TOP_PluginInfo* info)
     info->customOPInfo.authorName->setString("SAT");
     info->customOPInfo.authorEmail->setString("levoy@sat.qc.ca");
 
-    // 1 required image input; 2 = optional depth map, 3 = optional mask
+    // Exactly one input, on purpose. Depth and mask arrive through parameters because asking
+    // TouchDesigner for a second input hangs it (AuxSource.h). Capping this at 1 makes that
+    // hang unreachable instead of leaving two connectors that would trigger it.
     info->customOPInfo.minInputs = 1;
-    info->customOPInfo.maxInputs = 3;
+    info->customOPInfo.maxInputs = 1;
 
-    info->customOPInfo.majorVersion = 2;
-    info->customOPInfo.minorVersion = 5;
+    info->customOPInfo.majorVersion = 3;
+    info->customOPInfo.minorVersion = 0;
 }
 
 DLLEXPORT TOP_CPlusPlusBase*
@@ -50,8 +57,8 @@ DestroyTOPInstance(TOP_CPlusPlusBase* instance, TOP_Context* context)
 
 } // extern "C"
 
-// recreate every cook, never cache: bypass/reactivate frees the cudaArray, leaving a
-// cached handle stale (sticky cudaErrorInvalidResourceHandle)
+// Recreate every cook, never cache: bypass/reactivate frees the cudaArray, which leaves a
+// cached handle stale (sticky cudaErrorInvalidResourceHandle).
 static void
 setupCudaSurface(cudaSurfaceObject_t* surface, cudaArray_t array)
 {
@@ -85,25 +92,27 @@ PixelSortTOP::~PixelSortTOP()
     if (myInputSurface)  cudaDestroySurfaceObject(myInputSurface);
     if (myOutputSurface) cudaDestroySurfaceObject(myOutputSurface);
     if (myStream)        cudaStreamDestroy(myStream);
-    // mySorter frees its buffers
+    // mySorter frees its own buffers
 }
 
 void
 PixelSortTOP::getGeneralInfo(TOP_GeneralInfo* ginfo, const OP_Inputs* inputs, void*)
 {
-    // cook on input/param change
+    // cook on input/parameter change only
     ginfo->cookEveryFrame = false;
     ginfo->cookEveryFrameIfAsked = false;
-    // Version read-only (runs even with no input, when execute early-returns)
+    // Version is read-only. Set here too, since execute() early-returns with no input.
     if (inputs) inputs->enablePar("Version", false);
 }
 
 void
 PixelSortTOP::getInfoPopupString(OP_String* info, void*)
 {
-    char buf[128];
+    char buf[192];
     snprintf(buf, sizeof(buf),
-             "Pixel Sort v%s\nIn 1: image   In 2: depth map   In 3: mask", kVersion);
+             "Pixel Sort v%s\n"
+             "Input 1: image. Depth and mask are set by the Depth TOP / Mask TOP parameters.",
+             kVersion);
     info->setString(buf);
 }
 
@@ -111,6 +120,7 @@ void
 PixelSortTOP::execute(TOP_Output* output, const OP_Inputs* inputs, void*)
 {
     myError = nullptr;
+    myWarning = nullptr;
     inputs->enablePar("Version", false);
 
     if (inputs->getNumInputs() < 1)
@@ -139,29 +149,30 @@ PixelSortTOP::execute(TOP_Output* output, const OP_Inputs* inputs, void*)
                   "Convert upstream with a TOP set to 8-bit fixed.";
         return;
     }
-    if ((int)inDesc.width  > pixelsort::kMaxDim ||
-        (int)inDesc.height > pixelsort::kMaxDim)
+    // No fixed dimension limit: the composite key sizes its fields to the frame. What is
+    // bounded is the pixel count, against the sort's item-count limit.
     {
-        myError = "Resolution exceeds the 8192-pixel limit of the composite key.";
-        return;
+        const char* why = nullptr;
+        if (!pixelsort::supportedResolution((int)inDesc.width, (int)inDesc.height, &why))
+        {
+            myError = why;
+            return;
+        }
     }
 
-    // output matches input
+    // Output matches the input.
     TOP_CUDAOutputInfo info;
     info.textureDesc = inDesc;
     info.stream      = myStream;
 
-    // all input/param queries BEFORE beginCUDAOperations()
+    // Every inputs->* and TOP acquisition happens BEFORE beginCUDAOperations().
     OP_CUDAAcquireInfo acquireInfo;
     acquireInfo.stream = myStream;
     const OP_CUDAArrayInfo* inputArrayInfo = topInput->getCUDAArray(acquireInfo, nullptr);
 
-    // Optional aux inputs (2 = depth, 3 = mask), probed independently so a mask with no
-    // depth connected still works. GPU only: request() just asks TD for the cudaArray. It
-    // must never read the texture back to the host — that would block the cook until
-    // whatever produced the aux input (a depth network, for instance) had finished.
-    myDepthSrc.request(inputs, 1, myStream);
-    myMaskSrc.request(inputs, 2, myStream);
+    // Depth and mask: referenced TOPs, acquired zero-copy exactly like the image.
+    myDepthSrc.requestPar(inputs, "Depthtop", myStream);
+    myMaskSrc.requestPar(inputs, "Masktop", myStream);
 
     const OP_CUDAArrayInfo* outputArrayInfo = output->createCUDAArray(info, nullptr);
     if (!outputArrayInfo)
@@ -170,34 +181,36 @@ PixelSortTOP::execute(TOP_Output* output, const OP_Inputs* inputs, void*)
         return;
     }
 
-    // gather + clamp params
+    // ---- gather and clamp parameters --------------------------------------------------
     pixelsort::Params p;
     p.width  = (int)inDesc.width;
     p.height = (int)inDesc.height;
     p.bgra   = (inDesc.pixelFormat == OP_PixelFormat::BGRA8Fixed);
 
-    p.axis    = (pixelsort::Axis)   std::clamp(inputs->getParInt("Axis"),    0, 1);
-    p.order   = (pixelsort::Order)  std::clamp(inputs->getParInt("Order"),   0, 1);
-    p.sortKey = (pixelsort::Channel)std::clamp(inputs->getParInt("Sortkey"), 0, 7);
-    p.mode    = (pixelsort::Mode)   std::clamp(inputs->getParInt("Sortmode"),0, 5);
+    p.axis    = (pixelsort::Axis)   std::clamp(inputs->getParInt("Axis"),     0, 1);
+    p.order   = (pixelsort::Order)  std::clamp(inputs->getParInt("Order"),    0, 1);
+    p.sortKey = (pixelsort::Channel)std::clamp(inputs->getParInt("Sortkey"),  0, 7);
+    p.mode    = (pixelsort::Mode)   std::clamp(inputs->getParInt("Sortmode"), 0, 5);
     p.amount  = (float)std::clamp(inputs->getParDouble("Amount"), 0.0, 1.0);
     p.seed    = (float)inputs->getParDouble("Seed");
     p.bypass  = inputs->getParInt("Bypass") != 0;
 
     p.depthCompare = (pixelsort::DepthCompare)std::clamp(inputs->getParInt("Depthcompare"), 0, 4);
     p.depthChannel = (pixelsort::Channel)     std::clamp(inputs->getParInt("Depthchannel"), 0, 7);
-    p.depthValue   = (float)std::clamp(inputs->getParDouble("Depthvalue"), 0.0, 1.0);
-    p.depthTol     = (float)std::clamp(inputs->getParDouble("Depthtolerance"), 0.0, 1.0);
+    // Deliberately NOT clamped to 0..1: a 32-bit float depth map can carry metres, disparity,
+    // or any other unbounded scale, and clamping would collapse every comparison into 0..1.
+    p.depthValue = (float)inputs->getParDouble("Depthvalue");
+    p.depthTol   = fabsf((float)inputs->getParDouble("Depthtolerance"));
     {
-        float lo = (float)std::clamp(inputs->getParDouble("Depthrange", 0), 0.0, 1.0);
-        float hi = (float)std::clamp(inputs->getParDouble("Depthrange", 1), 0.0, 1.0);
+        const float lo = (float)inputs->getParDouble("Depthrange", 0);
+        const float hi = (float)inputs->getParDouble("Depthrange", 1);
         p.depthMin = std::min(lo, hi);   // tolerate an inverted range
         p.depthMax = std::max(lo, hi);
     }
     p.maskThreshold = (float)std::clamp(inputs->getParDouble("Maskthreshold"), 0.0, 1.0);
     p.confine       = inputs->getParInt("Confine") != 0;
 
-    // grey out the depth controls that the selected comparison does not use
+    // Grey out the depth controls the selected comparison does not use.
     {
         const bool onDepth = p.depthCompare != pixelsort::DepthCompare::Off;
         const bool isRange = p.depthCompare == pixelsort::DepthCompare::Range;
@@ -207,7 +220,15 @@ PixelSortTOP::execute(TOP_Output* output, const OP_Inputs* inputs, void*)
         inputs->enablePar("Depthrange",     isRange);
     }
 
-    // begin CUDA: cudaArray pointers valid now
+    // A referenced depth TOP that the comparison will ignore is almost certainly a mistake.
+    if (p.depthCompare == pixelsort::DepthCompare::Off &&
+        myDepthSrc.path() != auxsrc::AuxPath::None)
+        myWarning = "A Depth TOP is referenced but Depth Compare is Off, so it is ignored.";
+
+    // ---- CUDA: cudaArray pointers become valid here -----------------------------------
+    // Everything from here to endCUDAOperations() must be CUDA work only, and must never
+    // block the host: begin/end wrap TouchDesigner's Vulkan-CUDA semaphore handshake, and a
+    // host-side wait inside that window deadlocks the application.
     if (!myContext->beginCUDAOperations(nullptr))
     {
         myError = "beginCUDAOperations() failed.";
@@ -225,30 +246,35 @@ PixelSortTOP::execute(TOP_Output* output, const OP_Inputs* inputs, void*)
         myInputSurface = 0;
     }
 
-    // Aux resolution needs the CUDA context (texture views / fallback uploads).
+    // Resolving the aux textures needs the CUDA context: it builds the texture views.
     const auxsrc::AuxStatus depthSt = myDepthSrc.resolve(p.depthTex);
     const auxsrc::AuxStatus maskSt  = myMaskSrc.resolve(p.maskTex);
     if      (depthSt == auxsrc::AuxStatus::BadFormat)
-        myError = "Depth input (2): unsupported pixel format (RGB10A2 / RGB11Float). "
+        myError = "Depth TOP: unsupported pixel format (RGB10A2 / RGB11Float). "
                   "Any Mono/RG/RGBA TOP in 8-bit, 16-bit or float works.";
     else if (depthSt == auxsrc::AuxStatus::NotMapped)
-        myError = "Depth input (2): TouchDesigner did not map this texture into CUDA. "
-                  "Put a Null TOP directly before this input.";
+        myError = "Depth TOP: TouchDesigner did not map this texture into CUDA. "
+                  "Put a Null TOP between it and this node.";
     else if (maskSt == auxsrc::AuxStatus::BadFormat)
-        myError = "Mask input (3): unsupported pixel format (RGB10A2 / RGB11Float). "
+        myError = "Mask TOP: unsupported pixel format (RGB10A2 / RGB11Float). "
                   "Any Mono/RG/RGBA TOP in 8-bit, 16-bit or float works.";
     else if (maskSt == auxsrc::AuxStatus::NotMapped)
-        myError = "Mask input (3): TouchDesigner did not map this texture into CUDA. "
-                  "Put a Null TOP directly before this input.";
+        myError = "Mask TOP: TouchDesigner did not map this texture into CUDA. "
+                  "Put a Null TOP between it and this node.";
 
-    // swallow benign sticky error from surface (re)creation so process() reports only this cook
+    // Swallow any benign sticky error from surface re-creation, so process() reports only
+    // what happened on this cook.
     cudaGetLastError();
 
     const char* algoError = nullptr;
     mySorter.process(myInputSurface, myOutputSurface, p, myStream, &algoError);
-    if (algoError)
+    // Do not overwrite an aux diagnostic set above: "put a Null TOP between it and this
+    // node" tells the user what to fix, and a generic kernel error does not.
+    if (algoError && !myError)
         myError = algoError;
 
+    // Work is left queued on the stream on purpose. TouchDesigner orders it through the
+    // semaphores it signals here; waiting for it on the host would deadlock.
     myContext->endCUDAOperations(nullptr);
 }
 
@@ -258,8 +284,30 @@ PixelSortTOP::getErrorString(OP_String* error, void*)
     error->setString(myError);
 }
 
-// Info CHOP: how each optional aux input was read this cook.
-//   0 = not connected, 1 = zero-copy CUDA array, 2 = TD did not map it
+void
+PixelSortTOP::getWarningString(OP_String* warning, void*)
+{
+    warning->setString(myWarning);
+}
+
+// Name shown when hovering the input connector (TD 2025.33070+ API).
+void
+PixelSortTOP::inputConnectorLabel(int index, OP_InputLabel* inputLabel, void*)
+{
+    // OP_InputLabel::label has no initialiser in the SDK header ("OP_String* label;", with
+    // only reserved[] zeroed), so nothing in the type guarantees it is set -- TouchDesigner
+    // fills it in before the callback, and in practice always does. The check below is cheap
+    // insurance against a null, and that is all it is: it cannot catch a non-null garbage
+    // pointer, so do not read it as proof this callback is safe against a broken host.
+    if (!inputLabel || !inputLabel->label)
+        return;
+
+    if (index == 0)
+        inputLabel->label->setString("Image");
+}
+
+// Info CHOP: how each referenced aux TOP was read this cook.
+//   0 = not referenced, 1 = zero-copy CUDA array, 2 = TouchDesigner did not map it
 int32_t
 PixelSortTOP::getNumInfoCHOPChans(void*)
 {
@@ -271,35 +319,49 @@ PixelSortTOP::getInfoCHOPChan(int32_t index, OP_InfoCHOPChan* chan, void*)
 {
     if (index == 0)
     {
-        chan->name->setString("depth_input_path");
+        chan->name->setString("depth_top_path");
         chan->value = (float)(int32_t)myDepthSrc.path();
     }
     else
     {
-        chan->name->setString("mask_input_path");
+        chan->name->setString("mask_top_path");
         chan->value = (float)(int32_t)myMaskSrc.path();
     }
+}
+
+// A parameter append must never sit inside an assert. Release builds define NDEBUG, assert()
+// then expands to nothing, and whatever was inside it is never evaluated -- the parameter is
+// silently never created, and the node comes up with only its built-in Common page. Passing the
+// result in as an argument keeps the call unconditional in every build, while still tripping in
+// a debug build if TouchDesigner rejects the parameter.
+static void
+appended(OP_ParAppendResult res)
+{
+    assert(res == OP_ParAppendResult::Success);
+    (void)res;   // NDEBUG removes the assert, and with it the only use of res
 }
 
 void
 PixelSortTOP::setupParameters(OP_ParameterManager* manager, void*)
 {
-    const char* sortPage = "Sort";
+    const char* sortPage  = "Sort";
+    const char* depthPage = "Depth";
+    const char* maskPage  = "Mask";
 
-    // Sort Key channels; order matches pixelsort::Channel
+    // Channel menus; order matches pixelsort::Channel
     const char* chanNames[]  = { "Luminance", "Hue", "Saturation", "Value",
                                  "Red", "Green", "Blue", "Alpha" };
     const char* chanLabels[] = { "Luminance", "Hue", "Saturation", "Value",
                                  "Red", "Green", "Blue", "Alpha" };
 
-    // Bypass — API doesn't report native Bypass to plugin, so expose our own
+    // ------------------------------- Sort --------------------------------------------
+    // Bypass: the API does not report the native Bypass flag to plugins, so expose our own.
     {
         OP_NumericParameter np("Bypass");
         np.label = "Bypass";
         np.page  = sortPage;
         np.defaultValues[0] = 0.0;
-        OP_ParAppendResult res = manager->appendToggle(np);
-        assert(res == OP_ParAppendResult::Success);
+        appended(manager->appendToggle(np));
     }
     {
         OP_StringParameter sp("Axis");
@@ -308,8 +370,7 @@ PixelSortTOP::setupParameters(OP_ParameterManager* manager, void*)
         sp.defaultValue = "Horizontal";
         const char* names[]  = { "Horizontal", "Vertical" };
         const char* labels[] = { "Horizontal", "Vertical" };
-        OP_ParAppendResult res = manager->appendMenu(sp, 2, names, labels);
-        assert(res == OP_ParAppendResult::Success);
+        appended(manager->appendMenu(sp, 2, names, labels));
     }
     {
         OP_StringParameter sp("Order");
@@ -318,57 +379,56 @@ PixelSortTOP::setupParameters(OP_ParameterManager* manager, void*)
         sp.defaultValue = "Ascending";
         const char* names[]  = { "Ascending", "Descending" };
         const char* labels[] = { "Ascending", "Descending" };
-        OP_ParAppendResult res = manager->appendMenu(sp, 2, names, labels);
-        assert(res == OP_ParAppendResult::Success);
+        appended(manager->appendMenu(sp, 2, names, labels));
     }
     {
         OP_StringParameter sp("Sortkey");
         sp.label = "Sort Key";
         sp.page  = sortPage;
         sp.defaultValue = "Luminance";
-        OP_ParAppendResult res = manager->appendMenu(sp, 8, chanNames, chanLabels);
-        assert(res == OP_ParAppendResult::Success);
+        appended(manager->appendMenu(sp, 8, chanNames, chanLabels));
     }
-    // Sort Mode — interval/reveal style driven by Sort Amount
+    // Sort Mode: interval / reveal style, driven by Sort Amount.
     {
         OP_StringParameter sp("Sortmode");
         sp.label = "Sort Mode";
         sp.page  = sortPage;
-        // default to a mode where Amount is immediately live
-        sp.defaultValue = "Revealdark";
+        sp.defaultValue = "Revealdark";   // a mode where Amount is immediately live
         const char* names[]  = { "Full", "Revealdark", "Revealbright",
                                  "Random", "Edges", "Melt" };
         const char* labels[] = { "Full", "Reveal Dark", "Reveal Bright",
                                  "Random Intervals", "Edges", "Melt" };
-        OP_ParAppendResult res = manager->appendMenu(sp, 6, names, labels);
-        assert(res == OP_ParAppendResult::Success);
+        appended(manager->appendMenu(sp, 6, names, labels));
     }
-    // Sort Amount — drives the selected Sort Mode (0..1)
     {
         OP_NumericParameter np("Amount");
         np.label = "Sort Amount";
         np.page  = sortPage;
         np.defaultValues[0] = 0.5;
-        np.minValues[0] = 0.0;  np.maxValues[0] = 1.0;
         np.minSliders[0] = 0.0; np.maxSliders[0] = 1.0;
         np.clampMins[0] = true; np.clampMaxes[0] = true;
-        OP_ParAppendResult res = manager->appendFloat(np);
-        assert(res == OP_ParAppendResult::Success);
+        appended(manager->appendFloat(np));
     }
-    // Seed — Random Intervals pattern (animate for evolving randomness)
+    // Seed: shifts the Random Intervals pattern; animate for evolving randomness.
     {
         OP_NumericParameter np("Seed");
         np.label = "Seed";
         np.page  = sortPage;
         np.defaultValues[0] = 0.0;
-        np.minValues[0] = 0.0;  np.maxValues[0] = 100.0;
+        np.maxValues[0] = 100.0;
         np.minSliders[0] = 0.0; np.maxSliders[0] = 100.0;
-        np.clampMins[0] = true; // clamp low end only
-        OP_ParAppendResult res = manager->appendFloat(np);
-        assert(res == OP_ParAppendResult::Success);
+        np.clampMins[0] = true;   // clamp the low end only
+        appended(manager->appendFloat(np));
     }
-    // ---------------------------- Depth (input 2) ----------------------------
-    const char* depthPage = "Depth";
+
+    // ------------------------------- Depth -------------------------------------------
+    // The referenced TOP comes first: it is what makes the rest of the page do anything.
+    {
+        OP_StringParameter sp("Depthtop");
+        sp.label = "Depth TOP";
+        sp.page  = depthPage;
+        appended(manager->appendTOP(sp));
+    }
     {
         OP_StringParameter sp("Depthcompare");
         sp.label = "Depth Compare";
@@ -376,85 +436,81 @@ PixelSortTOP::setupParameters(OP_ParameterManager* manager, void*)
         sp.defaultValue = "Less";
         const char* names[]  = { "Off", "Less", "Greater", "Equal", "Range" };
         const char* labels[] = { "Off", "Less Than", "Greater Than", "Equal To", "In Range" };
-        OP_ParAppendResult res = manager->appendMenu(sp, 5, names, labels);
-        assert(res == OP_ParAppendResult::Success);
+        appended(manager->appendMenu(sp, 5, names, labels));
     }
     {
         OP_StringParameter sp("Depthchannel");
         sp.label = "Depth Channel";
         sp.page  = depthPage;
-        sp.defaultValue = "Red";   // depth maps carry depth in R (and in mono, R == value)
-        OP_ParAppendResult res = manager->appendMenu(sp, 8, chanNames, chanLabels);
-        assert(res == OP_ParAppendResult::Success);
+        sp.defaultValue = "Red";   // depth maps carry depth in R, and in mono R == value
+        appended(manager->appendMenu(sp, 8, chanNames, chanLabels));
     }
+    // The depth values below are intentionally unclamped: sliders cover the usual normalised
+    // 0..1 map, but a 32-bit float depth TOP can carry any scale and typing outside the
+    // slider range must keep working.
     {
         OP_NumericParameter np("Depthvalue");
         np.label = "Depth Value";
         np.page  = depthPage;
         np.defaultValues[0] = 0.5;
-        np.minValues[0] = 0.0;  np.maxValues[0] = 1.0;
         np.minSliders[0] = 0.0; np.maxSliders[0] = 1.0;
-        np.clampMins[0] = true; np.clampMaxes[0] = true;
-        OP_ParAppendResult res = manager->appendFloat(np);
-        assert(res == OP_ParAppendResult::Success);
+        np.clampMins[0] = false; np.clampMaxes[0] = false;
+        appended(manager->appendFloat(np));
     }
     {
         OP_NumericParameter np("Depthtolerance");
         np.label = "Depth Tolerance";
         np.page  = depthPage;
         np.defaultValues[0] = 0.05;
-        np.minValues[0] = 0.0;  np.maxValues[0] = 1.0;
         np.minSliders[0] = 0.0; np.maxSliders[0] = 0.5;
-        np.clampMins[0] = true; np.clampMaxes[0] = true;
-        OP_ParAppendResult res = manager->appendFloat(np);
-        assert(res == OP_ParAppendResult::Success);
+        np.clampMins[0] = false; np.clampMaxes[0] = false;
+        appended(manager->appendFloat(np));
     }
     {
         OP_NumericParameter np("Depthrange");
         np.label = "Depth Range";
         np.page  = depthPage;
-        np.defaultValues[0] = 0.4;  np.defaultValues[1] = 0.6;
+        np.defaultValues[0] = 0.25;  np.defaultValues[1] = 0.75;
         for (int i = 0; i < 2; ++i)
         {
-            np.minValues[i] = 0.0;  np.maxValues[i] = 1.0;
             np.minSliders[i] = 0.0; np.maxSliders[i] = 1.0;
-            np.clampMins[i] = true; np.clampMaxes[i] = true;
+            np.clampMins[i] = false; np.clampMaxes[i] = false;
         }
-        OP_ParAppendResult res = manager->appendFloat(np, 2);
-        assert(res == OP_ParAppendResult::Success);
+        appended(manager->appendFloat(np, 2));
     }
 
-    // ---------------------------- Mask (input 3) -----------------------------
-    const char* maskPage = "Mask";
+    // ------------------------------- Mask --------------------------------------------
+    {
+        OP_StringParameter sp("Masktop");
+        sp.label = "Mask TOP";
+        sp.page  = maskPage;
+        appended(manager->appendTOP(sp));
+    }
     {
         OP_NumericParameter np("Maskthreshold");
         np.label = "Mask Threshold";
         np.page  = maskPage;
         np.defaultValues[0] = 0.5;
-        np.minValues[0] = 0.0;  np.maxValues[0] = 1.0;
         np.minSliders[0] = 0.0; np.maxSliders[0] = 1.0;
         np.clampMins[0] = true; np.clampMaxes[0] = true;
-        OP_ParAppendResult res = manager->appendFloat(np);
-        assert(res == OP_ParAppendResult::Success);
+        appended(manager->appendFloat(np));
     }
-    // Confine — off lets the sort run from the region to the end of each line (bleed),
-    // on clips it to the region so nothing escapes.
+    // Confine governs the MASK gate only; the depth gate always confines. On, the sort is
+    // clipped to the mask. Off, it opens at the mask and runs to the end of each line.
     {
         OP_NumericParameter np("Confine");
         np.label = "Confine To Region";
         np.page  = maskPage;
-        np.defaultValues[0] = 0.0;
-        OP_ParAppendResult res = manager->appendToggle(np);
-        assert(res == OP_ParAppendResult::Success);
+        np.defaultValues[0] = 1.0;
+        appended(manager->appendToggle(np));
     }
 
-    // Version — read-only, shows the build version
+    // ------------------------------- Version -----------------------------------------
     {
         OP_StringParameter sp("Version");
         sp.label = "Version";
         sp.page  = "Version";
         sp.defaultValue = kVersion;
-        OP_ParAppendResult res = manager->appendString(sp);
-        assert(res == OP_ParAppendResult::Success);
+        appended(manager->appendString(sp));
     }
 }

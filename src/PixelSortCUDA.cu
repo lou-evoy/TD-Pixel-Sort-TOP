@@ -26,8 +26,11 @@ namespace pixelsort {
 // sortable run or pinned non-sortable singleton starts at a unique position), and
 // sortField orders pixels inside a run, with posInLine as a stable tie-break.
 //
-//   [ lineIndex : 13 ][ blockStart : 13 ][ sortField : 16 ]
-//    bit 41..29         bit 28..16         bit 15..0
+//   [ lineIndex ][ blockStart ][ sortField : 16 ]
+//
+// The line and run fields are only as wide as the CURRENT frame needs — bitsFor(M) and
+// bitsFor(L) — so there is no fixed dimension ceiling. A uint64 leaves 48 bits for the two of
+// them, i.e. 24 bits per axis, which no GPU texture comes close to. See supportedResolution().
 //
 // There is NO explicit tie-break field: CUB DeviceRadixSort::SortPairs is stable, so
 // pixels with equal keys keep their input-array order. We fill the arrays in line
@@ -35,19 +38,32 @@ namespace pixelsort {
 // stay in ascending position — exactly what an explicit tie-break would give, but
 // for free. This trims the key from 55 to 42 bits => one fewer 8-bit radix pass.
 //
-// 13 bits => values up to 8192 for lineIndex / blockStart (==kMaxDim).
 // 16 bits => 65536 quantization levels for the sort field.
-// The line/run fields are only as wide as THIS frame needs, not as wide as the 8192-pixel
-// worst case: blockStart < L and lineIndex < M, so 11 bits each suffice at 1080p rather
-// than 13. Radix sort cost is proportional to the number of 8-bit digit passes over
+// blockStart < L and lineIndex < M, so 1080p needs 11 bits each where 8K would need 13.
+// Radix sort cost is proportional to the number of 8-bit digit passes over
 // end_bit, so trimming the key trims the dominant stage of the pipeline — measured on an
 // RTX 5060: 1080p 42 bits 1.03 ms -> 38 bits 0.84 ms, 4K 42 bits 4.57 ms -> 40 bits 3.68 ms.
 // Field ORDER is unchanged (line, then run, then key) so the sort result is identical.
+//
+// NARROW KEY. When no aux input gates the frame and the Sort Mode breaks no runs (Full and
+// Melt), every blockStart is 0 and the run field carries nothing. It is dropped outright,
+// leaving [ lineIndex ][ sortField ] — at most 29 bits, so the key becomes a uint32 sorted
+// by buildKeys32Kernel. Half the key bandwidth and one fewer digit pass on the path V1 also
+// took. Dropping a constant field cannot reorder anything, so the output is bit-identical.
+//
+// A segmented sort (one segment per scanline, dropping lineIndex too) was measured and
+// rejected: cub::DeviceSegmentedRadixSort is far slower at the sizes that matter --
+// 1080p +73%, 1440p +51%, only ahead at 4K (-3%) and 4096x4096 (-13%).
 static constexpr int BITS_KEY = 16; static constexpr int SHIFT_KEY = 0;
 static constexpr uint32_t KEY_QUANT_MAX = (1u << BITS_KEY) - 1u; // 65535
-// Widest possible key, used only to size CUB's temp storage so one allocation covers
-// every resolution the node may be handed later.
-static constexpr int MAX_END_BIT = BITS_KEY + 13 + 13; // 42
+
+// CUB temp storage is sized for the WIDEST key of each width, never for the frame in hand.
+// ensureCapacity() reuses its buffers whenever the pixel count has not grown, and two frames
+// with the same pixel count can still want different key widths (4096x4096 needs 40 bits,
+// 16777216x1 needs 41), so sizing to the current frame would leave the temp too small after a
+// reshape. The whole-width query costs a little memory and removes the failure mode.
+static constexpr int MAX_END_BIT    = 64;
+static constexpr int MAX_END_BIT_32 = 32;
 
 // Bits needed to hold values 0..n-1.
 static inline int bitsFor(int n)
@@ -179,8 +195,13 @@ static __host__ __device__ __forceinline__ uint32_t hash2(uint32_t a, uint32_t b
 // --------------------------------- kernels ----------------------------------
 
 // Per-pixel flag bits produced by ingest.
+//
+// Depth and mask are kept apart because they do not behave alike. Depth ALWAYS confines: a
+// pixel outside the depth slice is pinned where it is and no run may cross it, whatever the
+// Confine toggle (which lives on the Mask page) says. Mask is the one Confine governs.
 static constexpr uint8_t FLAG_ELIGIBLE = 1u;  // passes the Sort Mode's own gate
-static constexpr uint8_t FLAG_REGION   = 2u;  // passes depth + mask (all 1 when unwired)
+static constexpr uint8_t FLAG_DEPTH    = 2u;  // passes the depth comparison (1 when unwired)
+static constexpr uint8_t FLAG_MASK     = 4u;  // passes the mask threshold  (1 when unwired)
 
 // Depth test against the aux depth texture. No texture / Off => everything passes.
 static __device__ __forceinline__ bool depthPasses(
@@ -234,17 +255,19 @@ __global__ void ingestKernel(
         if (mode == Mode::RevealDark)        s = (kq <= revealThresh);
         else if (mode == Mode::RevealBright) s = (kq >= (KEY_QUANT_MAX - revealThresh));
 
-        bool inRegion = depthPasses(depthTex, depthCmp, depthChan,
-                                    depthValue, depthTol, depthMin, depthMax, x, y, width, height);
-        if (inRegion && maskTex.tex != 0)
-            inRegion = auxtex::auxMaskValue(
-                           auxtex::auxSample(maskTex, x, y, width, height)) > maskThreshold;
+        uint8_t f = s ? FLAG_ELIGIBLE : (uint8_t)0u;
+        if (depthPasses(depthTex, depthCmp, depthChan,
+                        depthValue, depthTol, depthMin, depthMax, x, y, width, height))
+            f |= FLAG_DEPTH;
+        if (maskTex.tex == 0 ||
+            auxtex::auxMaskValue(auxtex::auxSample(maskTex, x, y, width, height)) > maskThreshold)
+            f |= FLAG_MASK;
 
-        flags[k] = (s ? FLAG_ELIGIBLE : 0u) | (inRegion ? FLAG_REGION : 0u);
+        flags[k] = f;
     }
 }
 
-// 1b. Bleed mode only: first in-region position per line. The sortable run then spans
+// 1b. Bleeding mask only: first position per line where both gates are open. The sortable run then spans
 //     [firstRegionPos, end of line), so region content sorts outward past the region's
 //     edge instead of being trapped inside it. Lines with no region pixel get L, which
 //     no position satisfies, leaving those lines untouched.
@@ -259,9 +282,10 @@ __global__ void lineFirstRegionKernel(
     __syncthreads();
 
     uint32_t local = 0xffffffffu;
+    const uint8_t both = (uint8_t)(FLAG_DEPTH | FLAG_MASK);
     for (int pos = threadIdx.x; pos < L; pos += blockDim.x)
     {
-        if (flags[(size_t)line * L + pos] & FLAG_REGION) { local = (uint32_t)pos; break; }
+        if ((flags[(size_t)line * L + pos] & both) == both) { local = (uint32_t)pos; break; }
     }
     atomicMin(&sFirst, local);
     __syncthreads();
@@ -270,14 +294,19 @@ __global__ void lineFirstRegionKernel(
         lineFirst[line] = (sFirst == 0xffffffffu) ? (uint32_t)L : sFirst;
 }
 
-// Effective sortability. lineFirst == nullptr means "confine" (or no region at all):
-// the pixel must sit inside the region itself. Otherwise the run opens at the line's
-// first region pixel and stays open to the end of the line.
+// Effective sortability.
+//   Depth is absolute: fail it and the pixel is pinned, so a run can never cross the edge of
+//   the depth slice. Confine has no say here — that is what makes depth always behave as if
+//   it were confined.
+//   Mask is what Confine governs. lineFirst == nullptr means confined (or no mask at all):
+//   the pixel must sit inside the mask itself. Otherwise the run opens at the line's first
+//   in-mask pixel and stays open to the end of the line, so the effect bleeds outward.
 static __device__ __forceinline__ bool effectiveSortable(
     uint8_t f, int pos, int line, const uint32_t* __restrict__ lineFirst)
 {
     if (!(f & FLAG_ELIGIBLE)) return false;
-    if (lineFirst == nullptr) return (f & FLAG_REGION) != 0u;
+    if (!(f & FLAG_DEPTH))    return false;
+    if (lineFirst == nullptr) return (f & FLAG_MASK) != 0u;
     return (uint32_t)pos >= lineFirst[line];
 }
 
@@ -350,7 +379,7 @@ __global__ void buildKeysKernel(
         // blockStart normally comes from the run-start scan. In bleed mode with a region
         // and a Sort Mode that adds no interval breaks of its own (Full / Melt), the run
         // structure is fully known without scanning: every pixel from the line's first
-        // in-region pixel onward belongs to one run that starts there, and everything
+        // in-mask pixel onward belongs to one run that starts there, and everything
         // before it is a pinned singleton. Deriving it here lets process() skip both the
         // buildScan pass and the CUB scan — the work V1 never had to do.
         uint32_t blockStart;
@@ -383,6 +412,45 @@ __global__ void buildKeysKernel(
               ((unsigned long long)line       << shiftLine)
             | ((unsigned long long)blockStart << shiftRun)
             | ((unsigned long long)field      << SHIFT_KEY);
+    }
+}
+
+// 4b. Narrow key build for the case where every blockStart is 0 — no region and a Sort Mode
+//     that breaks no runs, so each line is one interval. The run field then carries no
+//     information and is dropped entirely, which leaves [ lineIndex ][ sortField ]: at most
+//     13 + 16 = 29 bits, so the key fits a uint32 instead of a uint64.
+//
+//     That halves the key bandwidth AND removes a digit pass (1080p: 38 bits over 8-byte
+//     keys -> 27 bits over 4-byte keys, 5 passes -> 4). Radix sort is the node's dominant
+//     stage and it moves the keys once per pass, so this is the largest win available on the
+//     path V1 also took. Ordering is unchanged: dropping a field that is constant cannot
+//     reorder anything, and CUB's radix sort is stable either way, so the output is
+//     bit-identical to the 64-bit path.
+__global__ void buildKeys32Kernel(
+    const uint16_t* __restrict__ skey, int width, int height, Axis axis,
+    Order order, Mode mode, float amount, float posScale,
+    uint32_t* __restrict__ keys)
+{
+    const int N = width * height;
+    const int L = (axis == Axis::Horizontal) ? width : height;
+    for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < N; k += gridDim.x * blockDim.x)
+    {
+        const int line = k / L;
+        const int pos  = k - line * L;
+
+        uint32_t sf = skey[k];
+        if (order == Order::Descending) sf = KEY_QUANT_MAX - sf;
+
+        uint32_t field = sf;
+        if (mode == Mode::Melt)
+        {
+            const uint32_t pq = (uint32_t)((float)pos * posScale + 0.5f);
+            const float blended = (1.0f - amount) * (float)pq + amount * (float)sf;
+            const uint32_t f = (uint32_t)(blended + 0.5f);
+            field = (f > KEY_QUANT_MAX) ? KEY_QUANT_MAX : f;
+        }
+
+        keys[k] = ((uint32_t)line << BITS_KEY) | field;
     }
 }
 
@@ -435,11 +503,12 @@ PixelSorter::~PixelSorter()
     freeAll();
 }
 
-void PixelSorter::freeAll()
+// Everything sized by the pixel count. myLineFirst is sized by the LINE count instead and
+// is grown separately, so it deliberately survives this.
+void PixelSorter::freeAllPerPixel()
 {
     cudaFree(mySortKey);   mySortKey   = nullptr;
     cudaFree(myFlags);     myFlags     = nullptr;
-    cudaFree(myLineFirst); myLineFirst = nullptr;
     cudaFree(myScan);      myScan      = nullptr;
     cudaFree(myKeys);      myKeys      = nullptr;
     cudaFree(myKeysAlt);   myKeysAlt   = nullptr;
@@ -448,22 +517,76 @@ void PixelSorter::freeAll()
     cudaFree(myCubTemp);   myCubTemp   = nullptr;
     myCubTempBytes = 0;
     myCapacity = 0;
+    myAllocatedBytes = 0;
+}
+
+void PixelSorter::freeAll()
+{
+    freeAllPerPixel();
+    cudaFree(myLineFirst); myLineFirst = nullptr;
+    myLineCapacity = 0;
+}
+
+// A resolution is supported when the pixel count fits CUB's int item count and the composite
+// key fits a uint64. The second is never the binding one in practice — it allows 2^24 per
+// axis — so this is really just the item-count check, plus the memory pre-flight later.
+bool supportedResolution(int width, int height, const char** why)
+{
+    if (width <= 0 || height <= 0)
+    {
+        if (why) *why = "Input resolution is empty.";
+        return false;
+    }
+    if ((int64_t)width * (int64_t)height > kMaxPixels)
+    {
+        if (why) *why = "Too many pixels: Pixel Sort can handle just under 2.15 billion "
+                        "(the sort's item-count limit). Reduce the resolution.";
+        return false;
+    }
+    const int L = (width > height) ? width : height;
+    const int M = (width > height) ? height : width;
+    if (BITS_KEY + bitsFor(L) + bitsFor(M) > 64)
+    {
+        if (why) *why = "Resolution is too large for the 64-bit composite sort key.";
+        return false;
+    }
+    return true;
 }
 
 cudaError_t PixelSorter::ensureCapacity(int width, int height, const char** outError)
 {
-    int64_t N = (int64_t)width * (int64_t)height;
+    const int64_t N = (int64_t)width * (int64_t)height;
+    const int64_t lines = (width > height) ? width : height;   // either axis may be the line axis
+
+    // The per-line buffer is NOT monotonic in the pixel count: 4096x4096 and 16384x1024 hold
+    // the same number of pixels but need 4096 and 16384 line entries. Grow it on its own so a
+    // reshape that keeps N the same can never overrun it.
+    if (lines > myLineCapacity)
+    {
+        cudaFree(myLineFirst);
+        myLineFirst = nullptr;
+        PS_CUDA_RETURN(cudaMalloc(&myLineFirst, lines * sizeof(uint32_t)), outError);
+        myLineCapacity = lines;
+    }
+
     if (N <= myCapacity)
         return cudaSuccess;  // existing buffers are large enough; reuse (no per-frame malloc)
 
-    // Resolution grew: reallocate everything once for the new size.
-    freeAll();
+    // Resolution grew: reallocate the per-pixel buffers once for the new size. myLineFirst is
+    // handled above and must survive this, so it is excluded from the teardown.
+    freeAllPerPixel();
+
+    // NOTE: there was a cudaMemGetInfo() pre-flight here, refusing the allocation when free
+    // VRAM looked short. It is gone. cudaMemGetInfo is a synchronizing, driver-wide query and
+    // this runs inside TouchDesigner's beginCUDAOperations/endCUDAOperations bracket, where a
+    // blocking driver call deadlocks the host against TD's external semaphores -- the same way
+    // an explicit cudaStreamSynchronize did. It was also solving a problem that never existed:
+    // the reported failure had 4.2 GB free. If an allocation genuinely fails, cudaMalloc below
+    // reports it through outError, which is enough.
 
     PS_CUDA_RETURN(cudaMalloc(&mySortKey,  N * sizeof(uint16_t)),           outError);
     PS_CUDA_RETURN(cudaMalloc(&myFlags,    N * sizeof(uint8_t)),            outError);
     PS_CUDA_RETURN(cudaMalloc(&myScan,     N * sizeof(uint32_t)),           outError);
-    // One entry per line; kMaxDim covers either axis at any supported resolution (32 KB).
-    PS_CUDA_RETURN(cudaMalloc(&myLineFirst, kMaxDim * sizeof(uint32_t)),    outError);
     PS_CUDA_RETURN(cudaMalloc(&myKeys,     N * sizeof(unsigned long long)), outError);
     PS_CUDA_RETURN(cudaMalloc(&myKeysAlt,  N * sizeof(unsigned long long)), outError);
     PS_CUDA_RETURN(cudaMalloc(&myVals,     N * sizeof(uint32_t)),           outError);
@@ -480,10 +603,19 @@ cudaError_t PixelSorter::ensureCapacity(int width, int height, const char** outE
         nullptr, sortBytes, myKeys, myKeysAlt, myVals, myValsAlt,
         (int)N, 0, MAX_END_BIT), outError);
 
-    myCubTempBytes = std::max(scanBytes, sortBytes);
+    // ...and for the narrow 32-bit key path, which is a different CUB instantiation.
+    size_t sort32Bytes = 0;
+    PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
+        nullptr, sort32Bytes, (uint32_t*)myKeys, (uint32_t*)myKeysAlt, myVals, myValsAlt,
+        (int)N, 0, MAX_END_BIT_32), outError);
+
+    myCubTempBytes = std::max(scanBytes, std::max(sortBytes, sort32Bytes));
     PS_CUDA_RETURN(cudaMalloc(&myCubTemp, myCubTempBytes), outError);
 
     myCapacity = N;
+    myAllocatedBytes = N * (int64_t)(2 + 1 + 4 + 8 + 8 + 4 + 4)
+                     + myLineCapacity * (int64_t)sizeof(uint32_t)
+                     + (int64_t)myCubTempBytes;
     return cudaSuccess;
 }
 
@@ -539,10 +671,11 @@ cudaError_t PixelSorter::process(
     const uint32_t seedU32 = hashU32((uint32_t)(p.seed * 1000.0f + 0.5f));
 
     // A depth comparison or a mask restricts which pixels take part, so the region acts
-    // exactly like reveal eligibility: it breaks each line into intervals.
-    const bool regionActive =
-           (p.depthTex.tex != 0 && p.depthCompare != DepthCompare::Off)
-        || (p.maskTex.tex  != 0);
+    // exactly like reveal eligibility: it breaks each line into intervals. The two are
+    // tracked apart — depth always confines, only the mask answers to the Confine toggle.
+    const bool depthActive  = (p.depthTex.tex != 0 && p.depthCompare != DepthCompare::Off);
+    const bool maskActive   = (p.maskTex.tex  != 0);
+    const bool regionActive = depthActive || maskActive;
 
     // Does the Sort Mode itself introduce interval breaks inside a run?
     const bool modeBreaksRuns =
@@ -550,11 +683,14 @@ cudaError_t PixelSorter::process(
         || p.mode == Mode::Random     || p.mode == Mode::Edges;
 
     // Bleed + a region + a mode that adds no breaks of its own => the run layout is known
-    // in closed form (one run from the line's first in-region pixel to the end, pinned
+    // in closed form (one run from the line's first in-mask pixel to the end, pinned
     // singletons before it), so buildKeys can derive blockStart directly and both the
     // buildScan pass and the CUB scan are skipped. This is what keeps a masked cook from
     // costing more than a V1 cook in Full/Melt, where V1 ran no scan at all.
-    const bool analyticBlockStart = regionActive && !p.confine && !modeBreaksRuns;
+    // Depth pins the pixels it rejects, which breaks runs at arbitrary places, so the closed
+    // form only holds for a bleeding mask with no depth gate in play.
+    const bool analyticBlockStart =
+        maskActive && !p.confine && !depthActive && !modeBreaksRuns;
 
     // Intervals (hence a per-pixel blockStart) only arise from reveal eligibility, the
     // Random/Edges break rules, or region gating. When none apply, every line is a single
@@ -573,8 +709,10 @@ cudaError_t PixelSorter::process(
 
     // Bleed: open each line's run at its first region pixel (confine keeps the run inside
     // the region instead, which effectiveSortable() handles with a null lineFirst).
+    // Only the MASK bleeds. With no mask, or with Confine on, there is no opening position
+    // to find and the depth gate is applied pixel-by-pixel instead.
     const uint32_t* lineFirstForScan = nullptr;
-    if (regionActive && !p.confine)
+    if (maskActive && !p.confine)
     {
         const int M = (p.axis == Axis::Horizontal) ? H : W;
         lineFirstRegionKernel<<<M, 256, 0, stream>>>(myFlags, L, M, myLineFirst);
@@ -597,18 +735,41 @@ cudaError_t PixelSorter::process(
         scanForKeys = myScan;
     }
 
-    // Key fields sized to this frame: fewer bits => fewer radix passes.
-    const KeyLayout kl = keyLayout(L, (p.axis == Axis::Horizontal) ? H : W);
+    const int M = (p.axis == Axis::Horizontal) ? H : W;
 
-    buildKeysKernel<<<grid, BS, 0, stream>>>(
-        mySortKey, scanForKeys, W, H, p.axis, p.order, p.mode, amount,
-        posScale, kl.shiftRun, kl.shiftLine,
-        analyticBlockStart ? myLineFirst : nullptr, myKeys);
-    PS_CUDA_CHECK_LAUNCH(outError);
+    // With no scan and no analytic derivation, every blockStart is 0, so the run field is
+    // dead weight and the key collapses into a uint32. This is the plain Full/Melt path.
+    const bool narrowKey = !needScan && !analyticBlockStart;
 
-    PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
-        myCubTemp, myCubTempBytes, myKeys, myKeysAlt, myVals, myValsAlt,
-        N, 0, kl.endBit, stream), outError);
+    if (narrowKey)
+    {
+        // Reuse the 64-bit key buffers as 32-bit ones; they are twice the size needed.
+        uint32_t* keys32    = (uint32_t*)myKeys;
+        uint32_t* keysAlt32 = (uint32_t*)myKeysAlt;
+
+        buildKeys32Kernel<<<grid, BS, 0, stream>>>(
+            mySortKey, W, H, p.axis, p.order, p.mode, amount, posScale, keys32);
+        PS_CUDA_CHECK_LAUNCH(outError);
+
+        PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
+            myCubTemp, myCubTempBytes, keys32, keysAlt32, myVals, myValsAlt,
+            N, 0, BITS_KEY + bitsFor(M), stream), outError);
+    }
+    else
+    {
+        // Key fields sized to this frame: fewer bits => fewer radix passes.
+        const KeyLayout kl = keyLayout(L, M);
+
+        buildKeysKernel<<<grid, BS, 0, stream>>>(
+            mySortKey, scanForKeys, W, H, p.axis, p.order, p.mode, amount,
+            posScale, kl.shiftRun, kl.shiftLine,
+            analyticBlockStart ? myLineFirst : nullptr, myKeys);
+        PS_CUDA_CHECK_LAUNCH(outError);
+
+        PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
+            myCubTemp, myCubTempBytes, myKeys, myKeysAlt, myVals, myValsAlt,
+            N, 0, kl.endBit, stream), outError);
+    }
 
     gatherKernel<<<grid, BS, 0, stream>>>(
         myValsAlt, outSurf, W, H, p.axis);

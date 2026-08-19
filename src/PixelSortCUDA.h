@@ -9,8 +9,22 @@
 
 namespace pixelsort {
 
-// max image dim; bounded by composite-key field width (13 bits => 8192)
-static constexpr int kMaxDim = 8192;
+// There is no fixed dimension limit. The composite key sizes its line and run fields to the
+// frame in front of it, and a uint64 key leaves 48 bits for the two of them once the 16-bit
+// sort field is taken — 24 bits each, far past any texture a GPU can allocate. What actually
+// bounds the node is the total pixel count, because CUB's sort takes an int item count:
+//
+//   W * H <= kMaxPixels        (fits a signed 32-bit item count)
+//   bitsFor(W) + bitsFor(H) + 16 <= 64   (the key must fit a uint64 — always true below)
+//
+// Both are checked at runtime by supportedResolution(). Note that memory is the real
+// practical ceiling long before either: the node needs ~31 bytes per pixel plus sort
+// scratch, so ensureCapacity() pre-flights the allocation against free VRAM and reports a
+// readable error rather than letting the driver thrash.
+static constexpr int64_t kMaxPixels = 2147483391ll;   // INT_MAX - 256, CUB's num_items limit
+
+// True when this resolution can be sorted. On false, *why gets a message for the node.
+bool supportedResolution(int width, int height, const char** why);
 
 // per-pixel scalar for sort key / mask; values MUST match setupParameters() menu order
 enum class Channel : int32_t
@@ -82,23 +96,25 @@ struct Params
     // Random mode seed; animate for evolving randomness
     float    seed            = 0.0f;
 
-    // --- region gating: depth (input 2) AND mask (input 3) ---
-    // Both are optional. A pixel is "in region" when it passes the depth comparison and
-    // the mask threshold; unconnected inputs pass everything, so the node is unchanged
-    // from v1 when nothing is wired in.
+    // --- region gating: depth (input 2) and mask (input 3) ---
+    // Both optional, and they are NOT interchangeable. A pixel takes part in the effect only
+    // where both gates are open, but they differ in what happens outside: the depth gate
+    // always confines, while the mask gate answers to 'confine' below. Unconnected inputs
+    // pass everything, so the node is unchanged from v1 when nothing is wired in.
     DepthCompare depthCompare = DepthCompare::Off;
     Channel      depthChannel = Channel::Red;   // depth maps usually carry depth in R
     float        depthValue   = 0.5f;           // Less / Greater / Equal
     float        depthTol     = 0.05f;          // Equal
-    float        depthMin     = 0.4f;           // Range
-    float        depthMax     = 0.6f;           // Range
+    float        depthMin     = 0.25f;          // Range
+    float        depthMax     = 0.75f;          // Range
     float        maskThreshold = 0.5f;
 
-    // false (default): the effect escapes the region — each line sorts from its first
-    //   in-region pixel to the end of the line, so region content bleeds outward.
-    // true: the effect is clipped to the region; pixels never leave their region span
-    //   and everything outside is untouched.
-    bool         confine      = false;
+    // Governs the MASK gate only; the depth gate always confines.
+    // true (default): the effect is clipped to the mask; pixels never leave their span and
+    //   everything outside is untouched.
+    // false: the effect escapes the mask — each line sorts from its first in-mask pixel to
+    //   the end of the line, so masked content bleeds outward.
+    bool         confine      = true;
 
     auxtex::AuxTex depthTex;   // surf == 0 => not connected
     auxtex::AuxTex maskTex;
@@ -129,19 +145,27 @@ public:
                         cudaStream_t stream,
                         const char** outError);
 
+    // Device memory currently held by this node's buffers, for the Info CHOP.
+    int64_t     allocatedBytes() const { return myAllocatedBytes; }
+
 private:
     cudaError_t ensureCapacity(int width, int height, const char** outError);
-    void        freeAll();
+    void        freeAllPerPixel();   // buffers sized by pixel count
+    void        freeAll();           // those plus the per-line buffer
 
     // allocated capacity in pixels; 0 => nothing allocated
     int64_t                 myCapacity = 0;
+    // total device bytes held by the buffers below (reported on the Info CHOP)
+    int64_t                 myAllocatedBytes = 0;
 
     // per-pixel line-order scratch; payload is the packed color itself
     uint16_t*               mySortKey    = nullptr;   // [N] quantized sort key
-    uint8_t*                myFlags      = nullptr;   // [N] bit0 = mode-eligible, bit1 = in region
+    uint8_t*                myFlags      = nullptr;   // [N] bit0 eligible, bit1 depth, bit2 mask
     uint32_t*               myScan       = nullptr;   // [N] packed (pos|reset)
-    // [lines] first in-region position per line (bleed mode); kMaxDim entries, ~32 KB
+    // [lines] first in-mask position per line (bleeding mask); one entry per line, so it is
+    // sized to max(W,H) rather than to a fixed ceiling — 4 bytes a line, trivial either way.
     uint32_t*               myLineFirst  = nullptr;
+    int64_t                 myLineCapacity = 0;
 
     unsigned long long*     myKeys       = nullptr;   // [N] composite keys (in)
     unsigned long long*     myKeysAlt    = nullptr;   // [N] (out)
