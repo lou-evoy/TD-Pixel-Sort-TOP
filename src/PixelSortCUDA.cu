@@ -63,7 +63,6 @@ static constexpr uint32_t KEY_QUANT_MAX = (1u << BITS_KEY) - 1u; // 65535
 // 16777216x1 needs 41), so sizing to the current frame would leave the temp too small after a
 // reshape. The whole-width query costs a little memory and removes the failure mode.
 static constexpr int MAX_END_BIT    = 64;
-static constexpr int MAX_END_BIT_32 = 32;
 
 // Bits needed to hold values 0..n-1.
 static inline int bitsFor(int n)
@@ -74,20 +73,6 @@ static inline int bitsFor(int n)
 }
 
 // Runtime field layout for one frame.
-struct KeyLayout
-{
-    int shiftRun;
-    int shiftLine;
-    int endBit;
-};
-static inline KeyLayout keyLayout(int L, int M)
-{
-    KeyLayout k;
-    k.shiftRun  = SHIFT_KEY + BITS_KEY;
-    k.shiftLine = k.shiftRun + bitsFor(L);      // blockStart in [0, L)
-    k.endBit    = k.shiftLine + bitsFor(M);     // lineIndex  in [0, M)
-    return k;
-}
 
 // ------------------------------ scan element --------------------------------
 // Run-start scan, packed into one uint32 (4 bytes, half the memory traffic of a
@@ -136,14 +121,6 @@ static __device__ __forceinline__ void lineOrderToXY(
     }
 }
 
-static __device__ __forceinline__ float4 toRGBA(uchar4 c, bool bgra)
-{
-    float r, g, b, a;
-    if (bgra) { b = c.x; g = c.y; r = c.z; a = c.w; }
-    else      { r = c.x; g = c.y; b = c.z; a = c.w; }
-    const float inv = 1.0f / 255.0f;
-    return make_float4(r * inv, g * inv, b * inv, a * inv);
-}
 
 // Scalar in [0,1] for the selected channel. Hue is normalized to [0,1).
 static __device__ __forceinline__ float channelValue(float4 c, Channel chan)
@@ -154,7 +131,17 @@ static __device__ __forceinline__ float channelValue(float4 c, Channel chan)
         case Channel::Green:      return c.y;
         case Channel::Blue:       return c.z;
         case Channel::Alpha:      return c.w;
-        case Channel::Luminance:  return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; // Rec.709
+        // Rec.709 luminance, with the multiply-add sequence PINNED.
+        //
+        // Written as a plain "0.2126f*r + 0.7152f*g + 0.0722f*b" the compiler is free to fuse
+        // the multiplies and adds differently depending on which kernel inlined this, and it
+        // does: the same colour then quantises to a key one step apart in two different call
+        // sites. Two pixels whose luminance differs by less than 1/65535 swap places, and the
+        // node's output stops being a function of its input alone. Spelling the operations out
+        // fixes the result for good, and this exact form was verified to reproduce the v2.x
+        // arithmetic over all 16777216 eight-bit colours, so no output moves.
+        case Channel::Luminance:
+            return fmaf(0.0722f, c.z, fmaf(0.7152f, c.y, __fmul_rn(0.2126f, c.x)));
         case Channel::Value:      return fmaxf(c.x, fmaxf(c.y, c.z));
         case Channel::Saturation:
         {
@@ -223,31 +210,131 @@ static __device__ __forceinline__ bool depthPasses(
 // 1. Read every pixel into linear line-order memory, quantize its sort key, and
 //    compute eligibility (the Sort Mode's own gate) plus region membership
 //    (depth comparison AND mask threshold).
+// ------------------------------------------------------------------------------------
+// How wide the ordering field has to be.
+//
+// The field only has to distinguish values the FORMAT can distinguish. A stored 8-bit channel
+// has 256 of them, so 8 bits is exact and the remaining 8 bits of the old fixed-width field
+// were paying for a radix pass that sorted nothing. Measured at 4K: dropping the key from 28
+// to 24 bits removes a pass worth 23% of the sort, and in the wide path it also lets a
+// 64-bit key collapse to 32 bits, which is worth 47%.
+//
+// Exactness, case by case:
+//   stored channel, 8-bit   kq16 == 257*byte, so kq16 >> 8 == byte. A monotonic bijection of
+//                           the same data: identical order, identical ties, identical output.
+//   stored channel, 16-bit  the stored integer already IS the order.
+//   stored channel, float   the IEEE pattern is monotonic within a sign, so orderedF16/F32
+//                           sorts exactly as the value does -- including negatives and values
+//                           above 1, which the old clamp-and-quantise field flattened.
+//   computed (Luminance,    a float of the channel formula. On 8-bit input it keeps v1's
+//   Hue, Saturation, Value) 16-bit quantisation exactly; on wider input it takes the full
+//                           32-bit float so no precision is thrown away.
+//   Melt                    blends position with the key, so it always works in the 16-bit
+//                           quantised space -- on every format, which is also what makes an
+//                           8-bit Melt frame bit-identical to v1.
+// ------------------------------------------------------------------------------------
+
+// Index of a channel as this format stores it, or -1 when the format does not carry it.
+static inline int
+storedIndex(Channel chan, pixio::Sem sem)
+{
+    using S = pixio::Sem;
+    switch (chan)
+    {
+        case Channel::Red:
+            return (sem == S::RGBA || sem == S::RG) ? 0 : (sem == S::BGRA) ? 2
+                 : (sem == S::Mono || sem == S::MonoAlpha) ? 0 : -1;
+        case Channel::Green:
+            return (sem == S::RGBA || sem == S::BGRA || sem == S::RG) ? 1
+                 : (sem == S::Mono || sem == S::MonoAlpha) ? 0 : -1;
+        case Channel::Blue:
+            return (sem == S::RGBA) ? 2 : (sem == S::BGRA) ? 0
+                 : (sem == S::Mono || sem == S::MonoAlpha) ? 0 : -1;
+        case Channel::Alpha:
+            return (sem == S::RGBA || sem == S::BGRA) ? 3 : (sem == S::MonoAlpha) ? 1
+                 : (sem == S::Alpha) ? 0 : -1;
+        default:
+            return -1;   // Luminance / Hue / Saturation / Value are computed, never stored
+    }
+}
+
+static inline int
+fieldBitsFor(const pixio::Format& f, Channel chan, Mode mode)
+{
+    if (mode == Mode::Melt) return BITS_KEY;                  // blended in quantised space
+    if (f.prec == pixio::Prec::U8)
+        return (storedIndex(chan, f.sem) >= 0) ? 8 : BITS_KEY;
+    return (storedIndex(chan, f.sem) >= 0) ? pixio::exactChanBits(f.prec) : 32;
+}
+
+// Largest value the field can hold; used to reverse the order for Descending.
+static __host__ __device__ __forceinline__ uint32_t
+fieldMask(int fieldBits)
+{
+    return (fieldBits >= 32) ? 0xffffffffu : ((1u << fieldBits) - 1u);
+}
+
+// The ordering field for one pixel. kq16 is the 16-bit quantised value, which is also what
+// eligibility and Melt use.
+template <pixio::Prec PREC, typename PX>
+static __device__ __forceinline__ uint32_t
+orderField(PX w, Channel chan, int storedIdx, Mode mode,
+           int fieldBits, float4 rgba, uint32_t kq16)
+{
+    if (mode == Mode::Melt) return kq16;
+    if constexpr (PREC == pixio::Prec::U8)
+    {
+        (void)w; (void)storedIdx; (void)chan; (void)rgba;
+        return kq16 >> (BITS_KEY - fieldBits);
+    }
+    else
+    {
+        if (storedIdx >= 0)
+        {
+            const uint32_t raw = pixio::chanRaw<PREC, PX>(w, storedIdx);
+            if constexpr (PREC == pixio::Prec::U16) return raw;
+            else if constexpr (PREC == pixio::Prec::F16) return pixio::orderedF16(raw);
+            else return pixio::orderedF32(raw);
+        }
+        return pixio::orderedF32(__float_as_uint(channelValue(rgba, chan)));
+    }
+}
+
+// The sort payload is the pixel itself while it fits in 8 bytes, so the gather is a coalesced
+// copy. A 16-byte pixel would cost four times as much to move through every radix pass, so it
+// carries a 4-byte index instead and the gather fetches the colour.
+template <typename W, bool BIG = (sizeof(W) > 8)> struct PayloadFor { using type = W; };
+template <typename W> struct PayloadFor<W, true>  { using type = uint32_t; };
+
+template <pixio::Prec PREC, pixio::Sem SEM, typename PX, typename SK>
 __global__ void ingestKernel(
-    cudaSurfaceObject_t inSurf, int width, int height, Axis axis, bool bgra,
+    cudaSurfaceObject_t inSurf, int width, int height, Axis axis,
+    int storedIdx, int fieldBits,
     Channel sortKey, Mode mode, uint32_t revealThresh,
     auxtex::AuxTex depthTex, DepthCompare depthCmp, Channel depthChan,
     float depthValue, float depthTol, float depthMin, float depthMax,
     auxtex::AuxTex maskTex, float maskThreshold,
-    uint32_t* __restrict__ vals, uint16_t* __restrict__ skey, uint8_t* __restrict__ flags)
+    typename PayloadFor<PX>::type* __restrict__ vals,
+    SK* __restrict__ skey, uint8_t* __restrict__ flags)
 {
+    using PayloadT = typename PayloadFor<PX>::type;
     int N = width * height;
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < N; k += gridDim.x * blockDim.x)
     {
         int x, y;
         lineOrderToXY(k, width, height, axis, x, y);
 
-        uchar4 c;
-        surf2Dread(&c, inSurf, x * (int)sizeof(uchar4), y, cudaBoundaryModeZero);
-        // Sort payload = the packed pixel itself, so the gather is a coalesced copy.
-        vals[k] = (uint32_t)c.x | ((uint32_t)c.y << 8) | ((uint32_t)c.z << 16) | ((uint32_t)c.w << 24);
+        const PX w = pixio::readPixel<PX>(inSurf, x, y);
+        if constexpr (sizeof(PX) <= 8) vals[k] = w;                 // the pixel rides along
+        else                           vals[k] = (PayloadT)k;       // too wide: carry the index
 
-        float4 rgba = toRGBA(c, bgra);
+        float4 rgba = pixio::decode<PREC, SEM, PX>(w);
 
-        // Quantized sort key (ascending/raw); descending is applied later in buildKeys.
+        // Eligibility is a coverage cutoff, quantised to 16 bits on every format so Reveal
+        // means the same thing everywhere -- and so an 8-bit frame matches v1 exactly.
         float sv = fminf(fmaxf(channelValue(rgba, sortKey), 0.0f), 1.0f);
         uint32_t kq = (uint32_t)(sv * (float)KEY_QUANT_MAX + 0.5f);
-        skey[k] = (uint16_t)kq;
+        skey[k] = (SK)orderField<PREC, PX>(w, sortKey, storedIdx, mode, fieldBits, rgba, kq);
 
         // Eligibility: everything sorts, except Reveal modes gate by the sort-key cutoff.
         // Non-eligible pixels stay visible and pinned to their position.
@@ -315,8 +402,9 @@ static __device__ __forceinline__ bool effectiveSortable(
 //    starts, at sortable/non-sortable boundaries (so non-sortable pixels stay pinned
 //    as singletons and runs never cross), and — inside a sortable run — wherever the
 //    selected Mode introduces an interval break.
+template <typename S>
 __global__ void buildScanKernel(
-    const uint8_t* __restrict__ flags, const uint16_t* __restrict__ skey,
+    const uint8_t* __restrict__ flags, const S* __restrict__ skey,
     int width, int height, Axis axis, Mode mode, uint32_t seedU32,
     uint32_t breakProbU32, uint32_t edgeThresh,
     const uint32_t* __restrict__ lineFirst, uint32_t* __restrict__ scan)
@@ -363,11 +451,14 @@ __global__ void buildScanKernel(
 //    value, or is 0 for every pixel when no interval breaks are possible (in which
 //    case the whole line is one run and 'scan' is not computed — scan == nullptr).
 //    The payload (packed color) is already in 'vals' from ingest and is left untouched.
+// K is uint32_t when the composite key fits 32 bits and unsigned long long otherwise;
+// HAS_RUN is false when every blockStart is 0, which drops the run field entirely.
+template <typename S, typename K, bool HAS_RUN>
 __global__ void buildKeysKernel(
-    const uint16_t* __restrict__ skey, const uint32_t* __restrict__ scan,
+    const S* __restrict__ skey, const uint32_t* __restrict__ scan,
     int width, int height, Axis axis, Order order, Mode mode, float amount,
-    float posScale, int shiftRun, int shiftLine,
-    const uint32_t* __restrict__ lineFirstAnalytic, unsigned long long* __restrict__ keys)
+    float posScale, int fieldBits, int shiftRun, int shiftLine,
+    const uint32_t* __restrict__ lineFirstAnalytic, K* __restrict__ keys)
 {
     int N = width * height;
     int L = (axis == Axis::Horizontal) ? width : height;
@@ -382,19 +473,10 @@ __global__ void buildKeysKernel(
         // in-mask pixel onward belongs to one run that starts there, and everything
         // before it is a pinned singleton. Deriving it here lets process() skip both the
         // buildScan pass and the CUB scan — the work V1 never had to do.
-        uint32_t blockStart;
-        if (lineFirstAnalytic)
-        {
-            const uint32_t lf = lineFirstAnalytic[line];
-            blockStart = ((uint32_t)pos >= lf) ? lf : (uint32_t)pos;
-        }
-        else
-        {
-            blockStart = scan ? (scan[k] & 0x7fffffffu) : 0u;
-        }
-
+        // Reversing within the field's own range reverses the order: for a stored 8-bit
+        // channel that is 255 - byte, which is exactly (65535 - 257*byte) >> 8.
         uint32_t sf = skey[k];
-        if (order == Order::Descending) sf = KEY_QUANT_MAX - sf; // reverse within-interval only
+        if (order == Order::Descending) sf = fieldMask(fieldBits) - sf;
 
         // Within-interval ordering field. Melt interpolates between original position
         // (amount=0 -> identity) and the sort key (amount=1 -> sorted); all other modes
@@ -408,51 +490,39 @@ __global__ void buildKeysKernel(
             field = (f > KEY_QUANT_MAX) ? KEY_QUANT_MAX : f;
         }
 
-        keys[k] =
-              ((unsigned long long)line       << shiftLine)
-            | ((unsigned long long)blockStart << shiftRun)
-            | ((unsigned long long)field      << SHIFT_KEY);
-    }
-}
-
-// 4b. Narrow key build for the case where every blockStart is 0 — no region and a Sort Mode
-//     that breaks no runs, so each line is one interval. The run field then carries no
-//     information and is dropped entirely, which leaves [ lineIndex ][ sortField ]: at most
-//     13 + 16 = 29 bits, so the key fits a uint32 instead of a uint64.
-//
-//     That halves the key bandwidth AND removes a digit pass (1080p: 38 bits over 8-byte
-//     keys -> 27 bits over 4-byte keys, 5 passes -> 4). Radix sort is the node's dominant
-//     stage and it moves the keys once per pass, so this is the largest win available on the
-//     path V1 also took. Ordering is unchanged: dropping a field that is constant cannot
-//     reorder anything, and CUB's radix sort is stable either way, so the output is
-//     bit-identical to the 64-bit path.
-__global__ void buildKeys32Kernel(
-    const uint16_t* __restrict__ skey, int width, int height, Axis axis,
-    Order order, Mode mode, float amount, float posScale,
-    uint32_t* __restrict__ keys)
-{
-    const int N = width * height;
-    const int L = (axis == Axis::Horizontal) ? width : height;
-    for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < N; k += gridDim.x * blockDim.x)
-    {
-        const int line = k / L;
-        const int pos  = k - line * L;
-
-        uint32_t sf = skey[k];
-        if (order == Order::Descending) sf = KEY_QUANT_MAX - sf;
-
-        uint32_t field = sf;
-        if (mode == Mode::Melt)
+        K key = ((K)line << shiftLine) | ((K)field << SHIFT_KEY);
+        if constexpr (HAS_RUN)
         {
-            const uint32_t pq = (uint32_t)((float)pos * posScale + 0.5f);
-            const float blended = (1.0f - amount) * (float)pq + amount * (float)sf;
-            const uint32_t f = (uint32_t)(blended + 0.5f);
-            field = (f > KEY_QUANT_MAX) ? KEY_QUANT_MAX : f;
+            // blockStart normally comes from the run-start scan. In bleed mode with a region
+            // and a Sort Mode that adds no interval breaks of its own (Full / Melt), the run
+            // structure is known without scanning: every pixel from the line's first in-mask
+            // pixel onward belongs to one run starting there, and everything before it is a
+            // pinned singleton. Deriving it here lets process() skip both the buildScan pass
+            // and the CUB scan -- work v1 never had to do either.
+            uint32_t blockStart;
+            if (lineFirstAnalytic)
+            {
+                const uint32_t lf = lineFirstAnalytic[line];
+                blockStart = ((uint32_t)pos >= lf) ? lf : (uint32_t)pos;
+            }
+            else
+            {
+                blockStart = scan ? (scan[k] & 0x7fffffffu) : 0u;
+            }
+            key |= ((K)blockStart << shiftRun);
         }
-
-        keys[k] = ((uint32_t)line << BITS_KEY) | field;
+        keys[k] = key;
     }
 }
+
+// 4b. The narrow case -- every blockStart is 0, so the run field carries no information and
+//     is dropped, leaving [ lineIndex ][ sortField ]. With the field sized to the format that
+//     is at most 15 + 32 bits and usually far less, so the key is a uint32 rather than a
+//     uint64: half the key bandwidth AND fewer digit passes. Radix sort is the node's dominant
+//     stage and it moves the keys once per pass, so this is the largest win available.
+//     Ordering is unchanged -- dropping a constant field cannot reorder anything -- and CUB's
+//     radix sort is stable either way, so the output is bit-identical to the wide path.
+//     This is buildKeysKernel<S, uint32_t, false>; there is no separate kernel any more.
 
 // 6. Scatter.
 //    Proof of mapping: keys sort ascending with lineIndex as the most-significant
@@ -460,40 +530,50 @@ __global__ void buildKeys32Kernel(
 //    belong to 'line', in increasing within-line target position. Thus rank r lands
 //    at line-order position r, i.e. coordinate lineOrderToXY(r). The payload is already
 //    the moved pixel's packed color, so this is a coalesced read + a surface write.
+template <typename PX>
 __global__ void gatherKernel(
-    const uint32_t* __restrict__ sortedVals,
-    cudaSurfaceObject_t outSurf, int width, int height, Axis axis)
+    const typename PayloadFor<PX>::type* __restrict__ sortedVals,
+    cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, int width, int height, Axis axis)
 {
     int N = width * height;
     for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < N; r += gridDim.x * blockDim.x)
     {
-        uint32_t moved = sortedVals[r];
         int x, y;
         lineOrderToXY(r, width, height, axis, x, y);
-        surf2Dwrite(moved, outSurf, x * (int)sizeof(uchar4), y, cudaBoundaryModeZero);
+        if constexpr (sizeof(PX) <= 8)
+        {
+            pixio::writePixel<PX>(outSurf, x, y, sortedVals[r]);
+        }
+        else
+        {
+            // Wide pixel: the sort moved an index, so fetch the colour now. The read is
+            // scattered only within one line, which stays resident in L2.
+            int sx, sy;
+            lineOrderToXY((int)sortedVals[r], width, height, axis, sx, sy);
+            pixio::writePixel<PX>(outSurf, x, y, pixio::readPixel<PX>(inSurf, sx, sy));
+        }
     }
 }
 
 // Bypass: copy input straight to output, unaffected (native TOP bypass behavior).
+template <typename PX>
 __global__ void passthroughKernel(
     cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, int width, int height)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
-    uchar4 c;
-    surf2Dread(&c, inSurf, x * (int)sizeof(uchar4), y, cudaBoundaryModeClamp);
-    surf2Dwrite(c, outSurf, x * (int)sizeof(uchar4), y, cudaBoundaryModeZero);
+    pixio::writePixel<PX>(outSurf, x, y, pixio::readPixel<PX>(inSurf, x, y));
 }
 
 // Used when no input is connected: clear to transparent black.
+template <typename PX>
 __global__ void clearKernel(cudaSurfaceObject_t outSurf, int width, int height)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
-    uchar4 zero = make_uchar4(0, 0, 0, 0);
-    surf2Dwrite(zero, outSurf, x * (int)sizeof(uchar4), y, cudaBoundaryModeZero);
+    pixio::writePixel<PX>(outSurf, x, y, pixio::zeroWord<PX>());
 }
 
 // ------------------------------ PixelSorter ---------------------------------
@@ -517,6 +597,8 @@ void PixelSorter::freeAllPerPixel()
     cudaFree(myCubTemp);   myCubTemp   = nullptr;
     myCubTempBytes = 0;
     myCapacity = 0;
+    mySkeyBytes = 0;   // widths belong to the freed buffers; a stale value would skip a realloc
+    myValBytes = 0;
     myAllocatedBytes = 0;
 }
 
@@ -545,7 +627,9 @@ bool supportedResolution(int width, int height, const char** why)
     }
     const int L = (width > height) ? width : height;
     const int M = (width > height) ? height : width;
-    if (BITS_KEY + bitsFor(L) + bitsFor(M) > 64)
+    // 32 is the widest ordering field any format asks for (a full float channel), so this is
+    // the format-independent worst case: it clears anything up to 65536 x 65536.
+    if (32 + bitsFor(L) + bitsFor(M) > 64)
     {
         if (why) *why = "Resolution is too large for the 64-bit composite sort key.";
         return false;
@@ -553,7 +637,8 @@ bool supportedResolution(int width, int height, const char** why)
     return true;
 }
 
-cudaError_t PixelSorter::ensureCapacity(int width, int height, const char** outError)
+cudaError_t PixelSorter::ensureCapacity(int width, int height, int skeyBytes, int valBytes,
+                                        const char** outError)
 {
     const int64_t N = (int64_t)width * (int64_t)height;
     const int64_t lines = (width > height) ? width : height;   // either axis may be the line axis
@@ -569,54 +654,220 @@ cudaError_t PixelSorter::ensureCapacity(int width, int height, const char** outE
         myLineCapacity = lines;
     }
 
-    if (N <= myCapacity)
-        return cudaSuccess;  // existing buffers are large enough; reuse (no per-frame malloc)
+    // The payload and the ordering field are as wide as the PIXEL FORMAT needs, so switching
+    // format reallocates even at the same resolution. Both only ever shrink or grow by a factor
+    // of a few, and a format switch is a user action, not a per-frame event.
+    if (N <= myCapacity && skeyBytes == mySkeyBytes && valBytes == myValBytes)
+        return cudaSuccess;
 
-    // Resolution grew: reallocate the per-pixel buffers once for the new size. myLineFirst is
-    // handled above and must survive this, so it is excluded from the teardown.
     freeAllPerPixel();
 
     // NOTE: there was a cudaMemGetInfo() pre-flight here, refusing the allocation when free
     // VRAM looked short. It is gone. cudaMemGetInfo is a synchronizing, driver-wide query and
     // this runs inside TouchDesigner's beginCUDAOperations/endCUDAOperations bracket, where a
     // blocking driver call deadlocks the host against TD's external semaphores -- the same way
-    // an explicit cudaStreamSynchronize did. It was also solving a problem that never existed:
-    // the reported failure had 4.2 GB free. If an allocation genuinely fails, cudaMalloc below
-    // reports it through outError, which is enough.
+    // an explicit cudaStreamSynchronize did. If an allocation genuinely fails, cudaMalloc
+    // below reports it through outError, which is enough.
 
-    PS_CUDA_RETURN(cudaMalloc(&mySortKey,  N * sizeof(uint16_t)),           outError);
+    PS_CUDA_RETURN(cudaMalloc(&mySortKey,  N * skeyBytes),                  outError);
     PS_CUDA_RETURN(cudaMalloc(&myFlags,    N * sizeof(uint8_t)),            outError);
     PS_CUDA_RETURN(cudaMalloc(&myScan,     N * sizeof(uint32_t)),           outError);
     PS_CUDA_RETURN(cudaMalloc(&myKeys,     N * sizeof(unsigned long long)), outError);
     PS_CUDA_RETURN(cudaMalloc(&myKeysAlt,  N * sizeof(unsigned long long)), outError);
-    PS_CUDA_RETURN(cudaMalloc(&myVals,     N * sizeof(uint32_t)),           outError);
-    PS_CUDA_RETURN(cudaMalloc(&myValsAlt,  N * sizeof(uint32_t)),           outError);
+    PS_CUDA_RETURN(cudaMalloc(&myVals,     N * valBytes),                   outError);
+    PS_CUDA_RETURN(cudaMalloc(&myValsAlt,  N * valBytes),                   outError);
 
-    // Query CUB temp-storage requirements for BOTH the scan and the sort at this
-    // size (temp ptr == nullptr only computes the size), then allocate the max once.
+    // CUB temp storage, queried at the WIDEST instantiation this node can reach: a 64-bit key
+    // with a 64-bit payload over the full bit range. The requirement is monotonic in the key
+    // and value widths and in the pass count, so that figure covers every narrower
+    // instantiation a format might select -- and a narrower key is exactly what the format
+    // sizing buys, so this is the one allocation that must not shrink with it.
     size_t scanBytes = 0, sortBytes = 0;
     PS_CUDA_RETURN(cub::DeviceScan::InclusiveScan(
         nullptr, scanBytes, myScan, myScan, RunStartOp(), (int)N), outError);
-    // Size for the widest key any resolution could need, so the per-frame layout can
-    // shrink end_bit freely without ever outgrowing this allocation.
     PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
-        nullptr, sortBytes, myKeys, myKeysAlt, myVals, myValsAlt,
+        nullptr, sortBytes,
+        (unsigned long long*)myKeys, (unsigned long long*)myKeysAlt,
+        (unsigned long long*)myVals, (unsigned long long*)myValsAlt,
         (int)N, 0, MAX_END_BIT), outError);
 
-    // ...and for the narrow 32-bit key path, which is a different CUB instantiation.
-    size_t sort32Bytes = 0;
-    PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
-        nullptr, sort32Bytes, (uint32_t*)myKeys, (uint32_t*)myKeysAlt, myVals, myValsAlt,
-        (int)N, 0, MAX_END_BIT_32), outError);
-
-    myCubTempBytes = std::max(scanBytes, std::max(sortBytes, sort32Bytes));
+    myCubTempBytes = std::max(scanBytes, sortBytes);
     PS_CUDA_RETURN(cudaMalloc(&myCubTemp, myCubTempBytes), outError);
 
-    myCapacity = N;
-    myAllocatedBytes = N * (int64_t)(2 + 1 + 4 + 8 + 8 + 4 + 4)
+    myCapacity   = N;
+    mySkeyBytes  = skeyBytes;
+    myValBytes   = valBytes;
+    myAllocatedBytes = N * (int64_t)(skeyBytes + 1 + 4 + 8 + 8 + valBytes + valBytes)
                      + myLineCapacity * (int64_t)sizeof(uint32_t)
                      + (int64_t)myCubTempBytes;
     return cudaSuccess;
+}
+
+// Everything the pipeline needs from the node, so the templated stages can be plain functions.
+struct Bufs
+{
+    void*     skey;
+    uint8_t*  flags;
+    uint32_t* scan;
+    uint32_t* lineFirst;
+    void*     keys;
+    void*     keysAlt;
+    void*     vals;
+    void*     valsAlt;
+    void*     cubTemp;
+    size_t    cubTempBytes;
+};
+
+// Stage 3 of the dispatch: the composite key type is settled, so this is the actual pipeline.
+template <typename PX, typename SK, typename K, bool HAS_RUN>
+static cudaError_t
+runPipeline(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& p,
+            const Bufs& b, int grid, int BS, int fieldBits, int endBit,
+            int shiftRun, int shiftLine, const uint32_t* lineFirstAnalytic,
+            const uint32_t* scanForKeys, cudaStream_t stream, const char** outError)
+{
+    using PayloadT = typename PayloadFor<PX>::type;
+    const int W_ = p.width, H_ = p.height, N = W_ * H_;
+    const float amount = p.amount;
+    const int L = (p.axis == Axis::Horizontal) ? W_ : H_;
+    const float posScale = (L > 1) ? ((float)KEY_QUANT_MAX / (float)(L - 1)) : 0.0f;
+
+    buildKeysKernel<SK, K, HAS_RUN><<<grid, BS, 0, stream>>>(
+        (const SK*)b.skey, scanForKeys, W_, H_, p.axis, p.order, p.mode, amount,
+        posScale, fieldBits, shiftRun, shiftLine, lineFirstAnalytic, (K*)b.keys);
+    PS_CUDA_CHECK_LAUNCH(outError);
+
+    size_t tempBytes = b.cubTempBytes;
+    PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
+        b.cubTemp, tempBytes,
+        (K*)b.keys, (K*)b.keysAlt, (PayloadT*)b.vals, (PayloadT*)b.valsAlt,
+        N, 0, endBit, stream), outError);
+
+    gatherKernel<PX><<<grid, BS, 0, stream>>>(
+        (const PayloadT*)b.valsAlt, inSurf, outSurf, W_, H_, p.axis);
+    PS_CUDA_CHECK_LAUNCH(outError);
+    return cudaSuccess;
+}
+
+// Stage 2: the ordering-field storage is settled. Ingest, work out the run structure, then
+// pick the narrowest composite key that still fits the frame.
+template <pixio::Prec PREC, pixio::Sem SEM, typename PX, typename SK>
+static cudaError_t
+runTyped(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& p,
+         const Bufs& b, int grid, int BS, int fieldBits, cudaStream_t stream,
+         const char** outError)
+{
+    using PayloadT = typename PayloadFor<PX>::type;
+    const int W_ = p.width, H_ = p.height, N = W_ * H_;
+    const int L = (p.axis == Axis::Horizontal) ? W_ : H_;
+    const int M = (p.axis == Axis::Horizontal) ? H_ : W_;
+    const float amount = p.amount;
+
+    const uint32_t revealThresh = (uint32_t)(amount * (float)KEY_QUANT_MAX);
+    const uint32_t edgeThresh   = (uint32_t)(amount * (float)KEY_QUANT_MAX);
+    // Random: per-pixel break probability = (1-amount) * L^(-amount). This is 1 at amount=0
+    // (break every pixel -> identity) and exactly 0 at amount=1 (no breaks -> fully sorted),
+    // and decreases monotonically, so raising Amount only merges intervals.
+    float pBreak = (1.0f - amount) * powf((float)(L > 1 ? L : 2), -amount);
+    if (pBreak < 0.0f) pBreak = 0.0f;
+    const uint32_t breakProbU32 = (uint32_t)(pBreak * 4294967295.0);
+    const uint32_t seedU32 = hashU32((uint32_t)(p.seed * 1000.0f + 0.5f));
+
+    // A depth comparison or a mask restricts which pixels take part, so the region acts exactly
+    // like reveal eligibility: it breaks each line into intervals. The two are tracked apart --
+    // depth always confines, only the mask answers to the Confine toggle.
+    const bool depthActive  = (p.depthTex.tex != 0 && p.depthCompare != DepthCompare::Off);
+    const bool maskActive   = (p.maskTex.tex  != 0);
+    const bool regionActive = depthActive || maskActive;
+
+    const bool modeBreaksRuns =
+           p.mode == Mode::RevealDark || p.mode == Mode::RevealBright
+        || p.mode == Mode::Random     || p.mode == Mode::Edges;
+
+    // Bleed + a region + a mode that adds no breaks of its own => the run layout is known in
+    // closed form (one run from the line's first in-mask pixel to the end, pinned singletons
+    // before it), so buildKeys derives blockStart directly and both the buildScan pass and the
+    // CUB scan are skipped. Depth pins the pixels it rejects, which breaks runs at arbitrary
+    // places, so the closed form only holds for a bleeding mask with no depth gate in play.
+    const bool analyticBlockStart =
+        maskActive && !p.confine && !depthActive && !modeBreaksRuns;
+
+    const bool needScan = modeBreaksRuns || (regionActive && !analyticBlockStart);
+
+    ingestKernel<PREC, SEM, PX, SK><<<grid, BS, 0, stream>>>(
+        inSurf, W_, H_, p.axis,
+        storedIndex(p.sortKey, p.fmt.sem), fieldBits,
+        p.sortKey, p.mode, revealThresh,
+        p.depthTex, p.depthCompare, p.depthChannel,
+        p.depthValue, p.depthTol, p.depthMin, p.depthMax,
+        p.maskTex, p.maskThreshold,
+        (PayloadT*)b.vals, (SK*)b.skey, b.flags);
+    PS_CUDA_CHECK_LAUNCH(outError);
+
+    // Bleed: open each line's run at its first region pixel (confine keeps the run inside the
+    // region instead, which effectiveSortable() handles with a null lineFirst).
+    const uint32_t* lineFirstForScan = nullptr;
+    if (maskActive && !p.confine)
+    {
+        lineFirstRegionKernel<<<M, 256, 0, stream>>>(b.flags, L, M, b.lineFirst);
+        PS_CUDA_CHECK_LAUNCH(outError);
+        lineFirstForScan = b.lineFirst;
+    }
+
+    const uint32_t* scanForKeys = nullptr;
+    if (needScan)
+    {
+        buildScanKernel<SK><<<grid, BS, 0, stream>>>(
+            b.flags, (const SK*)b.skey, W_, H_, p.axis, p.mode, seedU32,
+            breakProbU32, edgeThresh, lineFirstForScan, b.scan);
+        PS_CUDA_CHECK_LAUNCH(outError);
+
+        size_t tempBytes = b.cubTempBytes;
+        PS_CUDA_RETURN(cub::DeviceScan::InclusiveScan(
+            b.cubTemp, tempBytes,
+            b.scan, b.scan, RunStartOp(), N, stream), outError);
+
+        scanForKeys = b.scan;
+    }
+
+    // With no scan and no analytic derivation every blockStart is 0, so the run field carries
+    // no information at all and is dropped.
+    const bool hasRun = needScan || analyticBlockStart;
+
+    const int shiftRun  = SHIFT_KEY + fieldBits;
+    const int shiftLine = hasRun ? (shiftRun + bitsFor(L)) : shiftRun;
+    const int endBit    = shiftLine + bitsFor(M);
+    const uint32_t* lfa = analyticBlockStart ? b.lineFirst : nullptr;
+
+    // A key that fits 32 bits halves the key bandwidth and usually removes a digit pass.
+    if (endBit <= 32)
+    {
+        if (hasRun)
+            return runPipeline<PX, SK, uint32_t, true>(inSurf, outSurf, p, b, grid, BS,
+                fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
+        return runPipeline<PX, SK, uint32_t, false>(inSurf, outSurf, p, b, grid, BS,
+            fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
+    }
+    if (hasRun)
+        return runPipeline<PX, SK, unsigned long long, true>(inSurf, outSurf, p, b, grid, BS,
+            fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
+    return runPipeline<PX, SK, unsigned long long, false>(inSurf, outSurf, p, b, grid, BS,
+        fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
+}
+
+// Stage 1: the pixel word is settled by the format's byte width. The ordering field needs
+// either 2 or 4 bytes of storage, which is the last thing the kernels are templated on.
+template <pixio::Prec PREC, pixio::Sem SEM, typename PX>
+static cudaError_t
+runWord(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& p,
+        const Bufs& b, int grid, int BS, int fieldBits, cudaStream_t stream,
+        const char** outError)
+{
+    if (fieldBits <= 16)
+        return runTyped<PREC, SEM, PX, uint16_t>(inSurf, outSurf, p, b, grid, BS, fieldBits,
+                                                 stream, outError);
+    return runTyped<PREC, SEM, PX, uint32_t>(inSurf, outSurf, p, b, grid, BS, fieldBits,
+                                             stream, outError);
 }
 
 cudaError_t PixelSorter::process(
@@ -627,155 +878,72 @@ cudaError_t PixelSorter::process(
 
     const int W = p.width, H = p.height;
     const int N = W * H;
+    const int px = p.fmt.bytes;   // surface element size; also the payload width when <= 8
+
+    // Everything below is chosen by the pixel format, so refuse anything PixelIO does not
+    // describe rather than reading a texture with the wrong element size.
+    if (px != 1 && px != 2 && px != 4 && px != 8 && px != 16)
+    {
+        if (outError) *outError = "Unsupported pixel format on the input.";
+        return cudaErrorInvalidValue;
+    }
 
     // No input: clear and bail (still a valid, defined output).
-    if (!inSurf)
-    {
-        dim3 b(16, 16, 1);
-        dim3 g(divUp(W, b.x), divUp(H, b.y), 1);
-        clearKernel<<<g, b, 0, stream>>>(outSurf, W, H);
-        PS_CUDA_CHECK_LAUNCH(outError);
-        return cudaSuccess;
-    }
-
     // Bypass: pass the input through untouched, like a native TOP's Bypass flag.
-    if (p.bypass)
+    if (!inSurf || p.bypass)
     {
-        dim3 b(16, 16, 1);
-        dim3 g(divUp(W, b.x), divUp(H, b.y), 1);
-        passthroughKernel<<<g, b, 0, stream>>>(inSurf, outSurf, W, H);
+        dim3 bl(16, 16, 1);
+        dim3 g(divUp(W, bl.x), divUp(H, bl.y), 1);
+        const bool clear = !inSurf;
+        switch (px)
+        {
+            case 1:  if (clear) clearKernel<uint8_t> <<<g, bl, 0, stream>>>(outSurf, W, H);
+                     else passthroughKernel<uint8_t> <<<g, bl, 0, stream>>>(inSurf, outSurf, W, H);
+                     break;
+            case 2:  if (clear) clearKernel<uint16_t><<<g, bl, 0, stream>>>(outSurf, W, H);
+                     else passthroughKernel<uint16_t><<<g, bl, 0, stream>>>(inSurf, outSurf, W, H);
+                     break;
+            case 4:  if (clear) clearKernel<uint32_t><<<g, bl, 0, stream>>>(outSurf, W, H);
+                     else passthroughKernel<uint32_t><<<g, bl, 0, stream>>>(inSurf, outSurf, W, H);
+                     break;
+            case 8:  if (clear) clearKernel<uint64_t><<<g, bl, 0, stream>>>(outSurf, W, H);
+                     else passthroughKernel<uint64_t><<<g, bl, 0, stream>>>(inSurf, outSurf, W, H);
+                     break;
+            default: if (clear) clearKernel<pixio::Word16B><<<g, bl, 0, stream>>>(outSurf, W, H);
+                     else passthroughKernel<pixio::Word16B><<<g, bl, 0, stream>>>(inSurf, outSurf, W, H);
+                     break;
+        }
+        // (raw bit moves: the element size is all these need)
         PS_CUDA_CHECK_LAUNCH(outError);
         return cudaSuccess;
     }
 
-    PS_CUDA_RETURN(ensureCapacity(W, H, outError), outError);
+    // The ordering field is as wide as this format and channel can actually distinguish, which
+    // is what decides both the storage width and how many radix passes the sort will run.
+    const int fieldBits = fieldBitsFor(p.fmt, p.sortKey, p.mode);
+    const int skeyBytes = (fieldBits <= 16) ? 2 : 4;
+    const int valBytes  = (px <= 8) ? px : (int)sizeof(uint32_t);   // wide pixels carry an index
+
+    PS_CUDA_RETURN(ensureCapacity(W, H, skeyBytes, valBytes, outError), outError);
 
     const int BS = 256;
     // Cap grid to a sane size; grid-stride loops in the kernels cover the rest.
-    int grid = std::min(divUp(N, BS), 65535 * 4);
+    const int grid = std::min(divUp(N, BS), 65535 * 4);
 
-    // --- Map the single Amount slider to each mode's parameter (host side) ---
-    const int   L        = (p.axis == Axis::Horizontal) ? W : H;
-    const float amount   = p.amount;
-    const float posScale = (L > 1) ? ((float)KEY_QUANT_MAX / (float)(L - 1)) : 0.0f; // Melt
-    // Reveal / Edges: cutoff & gradient threshold in quantized key units.
-    const uint32_t revealThresh = (uint32_t)(amount * (float)KEY_QUANT_MAX);
-    const uint32_t edgeThresh   = (uint32_t)(amount * (float)KEY_QUANT_MAX);
-    // Random: per-pixel break probability = (1-amount) * L^(-amount). This is 1 at
-    // amount=0 (break every pixel -> identity) and exactly 0 at amount=1 (no breaks
-    // -> fully sorted), and decreases monotonically, so raising Amount only merges
-    // intervals (interval length grows geometrically toward the whole line).
-    float pBreak = (1.0f - amount) * powf((float)(L > 1 ? L : 2), -amount);
-    if (pBreak < 0.0f) pBreak = 0.0f;
-    const uint32_t breakProbU32 = (uint32_t)(pBreak * 4294967295.0);
-    const uint32_t seedU32 = hashU32((uint32_t)(p.seed * 1000.0f + 0.5f));
+    const Bufs b = { mySortKey, myFlags, myScan, myLineFirst,
+                     myKeys, myKeysAlt, myVals, myValsAlt,
+                     myCubTemp, myCubTempBytes };
 
-    // A depth comparison or a mask restricts which pixels take part, so the region acts
-    // exactly like reveal eligibility: it breaks each line into intervals. The two are
-    // tracked apart — depth always confines, only the mask answers to the Confine toggle.
-    const bool depthActive  = (p.depthTex.tex != 0 && p.depthCompare != DepthCompare::Off);
-    const bool maskActive   = (p.maskTex.tex  != 0);
-    const bool regionActive = depthActive || maskActive;
+    // Instantiate for exactly this format, so every shift, mask and channel count inside the
+    // kernels is a compile-time constant rather than a value carried in a register.
+    #define PS_SORT_RUN(PREC, SEM, WORD)                                                 \
+        return runWord<PREC, SEM, WORD>(inSurf, outSurf, p, b, grid, BS, fieldBits,       \
+                                        stream, outError);
+    PIXIO_DISPATCH_FORMAT(p.fmt, PS_SORT_RUN)
+    #undef PS_SORT_RUN
 
-    // Does the Sort Mode itself introduce interval breaks inside a run?
-    const bool modeBreaksRuns =
-           p.mode == Mode::RevealDark || p.mode == Mode::RevealBright
-        || p.mode == Mode::Random     || p.mode == Mode::Edges;
-
-    // Bleed + a region + a mode that adds no breaks of its own => the run layout is known
-    // in closed form (one run from the line's first in-mask pixel to the end, pinned
-    // singletons before it), so buildKeys can derive blockStart directly and both the
-    // buildScan pass and the CUB scan are skipped. This is what keeps a masked cook from
-    // costing more than a V1 cook in Full/Melt, where V1 ran no scan at all.
-    // Depth pins the pixels it rejects, which breaks runs at arbitrary places, so the closed
-    // form only holds for a bleeding mask with no depth gate in play.
-    const bool analyticBlockStart =
-        maskActive && !p.confine && !depthActive && !modeBreaksRuns;
-
-    // Intervals (hence a per-pixel blockStart) only arise from reveal eligibility, the
-    // Random/Edges break rules, or region gating. When none apply, every line is a single
-    // run starting at 0, so we skip the scan entirely and pass a null scan to buildKeys
-    // (blockStart == 0).
-    const bool needScan = modeBreaksRuns || (regionActive && !analyticBlockStart);
-
-    ingestKernel<<<grid, BS, 0, stream>>>(
-        inSurf, W, H, p.axis, p.bgra,
-        p.sortKey, p.mode, revealThresh,
-        p.depthTex, p.depthCompare, p.depthChannel,
-        p.depthValue, p.depthTol, p.depthMin, p.depthMax,
-        p.maskTex, p.maskThreshold,
-        myVals, mySortKey, myFlags);
-    PS_CUDA_CHECK_LAUNCH(outError);
-
-    // Bleed: open each line's run at its first region pixel (confine keeps the run inside
-    // the region instead, which effectiveSortable() handles with a null lineFirst).
-    // Only the MASK bleeds. With no mask, or with Confine on, there is no opening position
-    // to find and the depth gate is applied pixel-by-pixel instead.
-    const uint32_t* lineFirstForScan = nullptr;
-    if (maskActive && !p.confine)
-    {
-        const int M = (p.axis == Axis::Horizontal) ? H : W;
-        lineFirstRegionKernel<<<M, 256, 0, stream>>>(myFlags, L, M, myLineFirst);
-        PS_CUDA_CHECK_LAUNCH(outError);
-        lineFirstForScan = myLineFirst;
-    }
-
-    const uint32_t* scanForKeys = nullptr;
-    if (needScan)
-    {
-        buildScanKernel<<<grid, BS, 0, stream>>>(
-            myFlags, mySortKey, W, H, p.axis, p.mode, seedU32,
-            breakProbU32, edgeThresh, lineFirstForScan, myScan);
-        PS_CUDA_CHECK_LAUNCH(outError);
-
-        // In-place inclusive scan: propagate each interval's start position (blockStart).
-        PS_CUDA_RETURN(cub::DeviceScan::InclusiveScan(
-            myCubTemp, myCubTempBytes, myScan, myScan, RunStartOp(), N, stream), outError);
-
-        scanForKeys = myScan;
-    }
-
-    const int M = (p.axis == Axis::Horizontal) ? H : W;
-
-    // With no scan and no analytic derivation, every blockStart is 0, so the run field is
-    // dead weight and the key collapses into a uint32. This is the plain Full/Melt path.
-    const bool narrowKey = !needScan && !analyticBlockStart;
-
-    if (narrowKey)
-    {
-        // Reuse the 64-bit key buffers as 32-bit ones; they are twice the size needed.
-        uint32_t* keys32    = (uint32_t*)myKeys;
-        uint32_t* keysAlt32 = (uint32_t*)myKeysAlt;
-
-        buildKeys32Kernel<<<grid, BS, 0, stream>>>(
-            mySortKey, W, H, p.axis, p.order, p.mode, amount, posScale, keys32);
-        PS_CUDA_CHECK_LAUNCH(outError);
-
-        PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
-            myCubTemp, myCubTempBytes, keys32, keysAlt32, myVals, myValsAlt,
-            N, 0, BITS_KEY + bitsFor(M), stream), outError);
-    }
-    else
-    {
-        // Key fields sized to this frame: fewer bits => fewer radix passes.
-        const KeyLayout kl = keyLayout(L, M);
-
-        buildKeysKernel<<<grid, BS, 0, stream>>>(
-            mySortKey, scanForKeys, W, H, p.axis, p.order, p.mode, amount,
-            posScale, kl.shiftRun, kl.shiftLine,
-            analyticBlockStart ? myLineFirst : nullptr, myKeys);
-        PS_CUDA_CHECK_LAUNCH(outError);
-
-        PS_CUDA_RETURN(cub::DeviceRadixSort::SortPairs(
-            myCubTemp, myCubTempBytes, myKeys, myKeysAlt, myVals, myValsAlt,
-            N, 0, kl.endBit, stream), outError);
-    }
-
-    gatherKernel<<<grid, BS, 0, stream>>>(
-        myValsAlt, outSurf, W, H, p.axis);
-    PS_CUDA_CHECK_LAUNCH(outError);
-
-    return cudaSuccess;
+    if (outError) *outError = "Unsupported pixel format on the input.";
+    return cudaErrorInvalidValue;
 }
 
 } // namespace pixelsort

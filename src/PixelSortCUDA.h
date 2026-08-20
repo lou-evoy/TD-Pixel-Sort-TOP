@@ -5,17 +5,20 @@
 
 #include "cuda_runtime.h"
 #include "AuxInput.h"
+#include "PixelIO.h"
 #include <cstdint>
 
 namespace pixelsort {
 
-// There is no fixed dimension limit. The composite key sizes its line and run fields to the
-// frame in front of it, and a uint64 key leaves 48 bits for the two of them once the 16-bit
-// sort field is taken — 24 bits each, far past any texture a GPU can allocate. What actually
-// bounds the node is the total pixel count, because CUB's sort takes an int item count:
+// There is no fixed dimension limit. The composite key sizes every field to the frame and the
+// pixel format in front of it: the sort field takes only as many bits as the format can actually
+// distinguish (8 for an 8-bit channel, 16 for 16-bit, 32 for float), and the line and run fields
+// take bitsFor(). Worst case is 32 + 15 + 15 = 62 bits, inside a uint64, and the common cases
+// collapse to a uint32 key — which is worth a whole radix pass. What actually bounds the node is
+// the total pixel count, because CUB's sort takes an int item count:
 //
 //   W * H <= kMaxPixels        (fits a signed 32-bit item count)
-//   bitsFor(W) + bitsFor(H) + 16 <= 64   (the key must fit a uint64 — always true below)
+//   maxFieldBits + bitsFor(W) + bitsFor(H) <= 64   (the key must fit a uint64)
 //
 // Both are checked at runtime by supportedResolution(). Note that memory is the real
 // practical ceiling long before either: the node needs ~31 bytes per pixel plus sort
@@ -119,8 +122,11 @@ struct Params
     auxtex::AuxTex depthTex;   // surf == 0 => not connected
     auxtex::AuxTex maskTex;
 
-    // BGRA8 vs RGBA8; only affects R/G/B channel mapping for the key, bytes moved verbatim
-    bool     bgra            = true;
+    // The input's pixel format. It decides how a channel decodes, how many bits an EXACT sort
+    // key needs, and how many bytes the sort has to move -- the pixel itself rides along as the
+    // sort payload, so a 1-byte Mono8 frame moves a quarter of what an RGBA8 frame does. Set
+    // from OP_TextureDesc::pixelFormat by the caller; the output uses the same format.
+    pixio::Format fmt;
 
     // copy input to output; our own bypass since the API hides the native flag
     bool     bypass          = false;
@@ -149,7 +155,8 @@ public:
     int64_t     allocatedBytes() const { return myAllocatedBytes; }
 
 private:
-    cudaError_t ensureCapacity(int width, int height, const char** outError);
+    cudaError_t ensureCapacity(int width, int height, int skeyBytes, int valBytes,
+                               const char** outError);
     void        freeAllPerPixel();   // buffers sized by pixel count
     void        freeAll();           // those plus the per-line buffer
 
@@ -158,8 +165,13 @@ private:
     // total device bytes held by the buffers below (reported on the Info CHOP)
     int64_t                 myAllocatedBytes = 0;
 
-    // per-pixel line-order scratch; payload is the packed color itself
-    uint16_t*               mySortKey    = nullptr;   // [N] quantized sort key
+    // Per-pixel line-order scratch. The payload is the pixel itself whenever it fits in 8
+    // bytes, so the gather is a coalesced copy; a 16-byte pixel (RGBA32Float) carries a 4-byte
+    // index instead and the gather fetches the colour, which moves far less through the sort.
+    // Both of these are sized in BYTES because their element width depends on the format:
+    // mySortKey is 2 bytes for an 8-bit input and 4 for a float one.
+    void*                   mySortKey    = nullptr;   // [N] ordering field
+    int32_t                 mySkeyBytes  = 0;
     uint8_t*                myFlags      = nullptr;   // [N] bit0 eligible, bit1 depth, bit2 mask
     uint32_t*               myScan       = nullptr;   // [N] packed (pos|reset)
     // [lines] first in-mask position per line (bleeding mask); one entry per line, so it is
@@ -169,8 +181,9 @@ private:
 
     unsigned long long*     myKeys       = nullptr;   // [N] composite keys (in)
     unsigned long long*     myKeysAlt    = nullptr;   // [N] (out)
-    uint32_t*               myVals       = nullptr;   // [N] packed RGBA payload (in)
-    uint32_t*               myValsAlt    = nullptr;   // [N] (out)
+    void*                   myVals       = nullptr;   // [N] payload: the pixel, or an index
+    void*                   myValsAlt    = nullptr;   // [N] (out)
+    int32_t                 myValBytes   = 0;         // payload width for the allocated buffers
 
     void*                   myCubTemp    = nullptr;   // shared scan/sort temp
     size_t                  myCubTempBytes = 0;

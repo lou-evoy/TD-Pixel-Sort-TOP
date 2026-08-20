@@ -13,7 +13,7 @@
 #include <cmath>
 
 // keep in sync with customOPInfo.major/minorVersion below
-static const char* kVersion = "3.0.0";
+static const char* kVersion = "3.1.0";
 
 extern "C"
 {
@@ -40,7 +40,7 @@ FillTOPPluginInfo(TOP_PluginInfo* info)
     info->customOPInfo.maxInputs = 1;
 
     info->customOPInfo.majorVersion = 3;
-    info->customOPInfo.minorVersion = 0;
+    info->customOPInfo.minorVersion = 1;
 }
 
 DLLEXPORT TOP_CPlusPlusBase*
@@ -74,11 +74,9 @@ setupCudaSurface(cudaSurfaceObject_t* surface, cudaArray_t array)
     cudaCreateSurfaceObject(surface, &desc);
 }
 
-static bool
-isSupported8BitRGBA(OP_PixelFormat f)
-{
-    return f == OP_PixelFormat::BGRA8Fixed || f == OP_PixelFormat::RGBA8Fixed;
-}
+// Which format the frame is in decides how a channel decodes, how wide an exact sort key has
+// to be, and how many bytes the sort moves. PixelIO describes every format TouchDesigner can
+// hand over except the two packed ones.
 
 PixelSortTOP::PixelSortTOP(const OP_NodeInfo* info, TOP_Context* context) :
     myNodeInfo(info), myContext(context), myStream(0),
@@ -143,10 +141,10 @@ PixelSortTOP::execute(TOP_Output* output, const OP_Inputs* inputs, void*)
         myError = "Only 2D textures are supported (no 3D / cube / 2D-array).";
         return;
     }
-    if (!isSupported8BitRGBA(inDesc.pixelFormat))
+    pixio::Format inFmt;
+    if (!pixio::describe(inDesc.pixelFormat, inFmt))
     {
-        myError = "Input must be 8-bit RGBA/BGRA (BGRA8Fixed or RGBA8Fixed). "
-                  "Convert upstream with a TOP set to 8-bit fixed.";
+        myError = pixio::unsupportedReason(inDesc.pixelFormat);
         return;
     }
     // No fixed dimension limit: the composite key sizes its fields to the frame. What is
@@ -185,7 +183,7 @@ PixelSortTOP::execute(TOP_Output* output, const OP_Inputs* inputs, void*)
     pixelsort::Params p;
     p.width  = (int)inDesc.width;
     p.height = (int)inDesc.height;
-    p.bgra   = (inDesc.pixelFormat == OP_PixelFormat::BGRA8Fixed);
+    p.fmt    = inFmt;
 
     p.axis    = (pixelsort::Axis)   std::clamp(inputs->getParInt("Axis"),     0, 1);
     p.order   = (pixelsort::Order)  std::clamp(inputs->getParInt("Order"),    0, 1);
