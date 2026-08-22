@@ -1,16 +1,3 @@
-/* Every pixel format TouchDesigner can hand this node, end to end.
- *
- * The sort is a per-line permutation, so two things must hold for EVERY format:
- *   1. each output line holds exactly the pixels of the corresponding input line -- no bits
- *      invented, lost or reinterpreted, whatever the element size;
- *   2. the line is ordered by the selected channel, read back through the format's own decode.
- *
- * Checking the permutation property is what catches a wrong surface element size: read a
- * 16-bit frame as bytes and the output is still "an image", but it is not a permutation of the
- * input, and this notices.
- *
- * The two packed formats (RGB10A2Fixed, RGB11Float) must be REFUSED, not mangled.
- */
 #include "PixelSortCUDA.h"
 #include "PixelIO.h"
 #include <cuda_runtime.h>
@@ -53,7 +40,6 @@ static const Case kCases[] = {
     { OP_PixelFormat::MonoA32Float, "MonoA32Float" },
 };
 
-// A channel description matching the format's element layout, for cudaMallocArray.
 static bool channelDesc(const pixio::Format& f, cudaChannelFormatDesc& cd)
 {
     const int bits = pixio::chanBytes(f.prec) * 8;
@@ -69,7 +55,6 @@ static bool channelDesc(const pixio::Format& f, cudaChannelFormatDesc& cd)
     }
 }
 
-// Decode one stored channel to a float, mirroring PixelIO's host-side view.
 static float decodeChan(const uint8_t* px, int idx, pixio::Prec prec)
 {
     if (prec == pixio::Prec::U8)  return px[idx] / 255.0f;
@@ -82,7 +67,6 @@ static float decodeChan(const uint8_t* px, int idx, pixio::Prec prec)
     float v; memcpy(&v, px + idx * 4, 4); return v;
 }
 
-// The channel the sort was asked to order by, as a float.
 static float keyOf(const uint8_t* px, const pixio::Format& f, Channel chan)
 {
     const int idx = (chan == Channel::Red) ? 0 : (chan == Channel::Green) ? 1 : 0;
@@ -97,7 +81,6 @@ static float keyOf(const uint8_t* px, const pixio::Format& f, Channel chan)
     }
 }
 
-// The channel that actually exists in this format and is safe to order by.
 static Channel keyChannelFor(const pixio::Format& f)
 {
     if (f.sem == pixio::Sem::Alpha) return Channel::Alpha;
@@ -113,8 +96,6 @@ static bool runCase(const Case& c, int W, int H)
     const int px = f.bytes;
     const size_t bytes = (size_t)W * H * px;
 
-    // Random bytes are a valid bit pattern for fixed point; for float formats build finite
-    // values on purpose (a random 32-bit word is often NaN, which has no sort order).
     std::vector<uint8_t> in(bytes);
     std::mt19937 rng(90210u ^ (unsigned)c.pf);
     if (f.prec == pixio::Prec::U8 || f.prec == pixio::Prec::U16)
@@ -122,14 +103,14 @@ static bool runCase(const Case& c, int W, int H)
     else if (f.prec == pixio::Prec::F16)
         for (size_t i = 0; i < bytes; i += 2)
         {
-            float v = ((float)(rng() % 20001) - 10000.0f) / 1000.0f;   // -10 .. +10
+            float v = ((float)(rng() % 20001) - 10000.0f) / 1000.0f;
             __half h = __float2half(v);
             uint16_t u; memcpy(&u, &h, 2); memcpy(&in[i], &u, 2);
         }
     else
         for (size_t i = 0; i < bytes; i += 4)
         {
-            float v = ((float)(rng() % 2000001) - 1000000.0f) / 1000.0f;  // -1000 .. +1000
+            float v = ((float)(rng() % 2000001) - 1000000.0f) / 1000.0f;
             memcpy(&in[i], &v, 4);
         }
 
@@ -164,7 +145,6 @@ static bool runCase(const Case& c, int W, int H)
     std::vector<uint8_t> out(bytes);
     cudaMemcpy2DFromArray(out.data(), W * px, aOut, 0, 0, W * px, H, cudaMemcpyDeviceToHost);
 
-    // 1. every row is a permutation of the input row, bit for bit
     bool perm = true;
     for (int y = 0; y < H && perm; ++y)
     {
@@ -180,7 +160,6 @@ static bool runCase(const Case& c, int W, int H)
         if (a != b) perm = false;
     }
 
-    // 2. each row is ascending in the selected channel
     bool ordered = true;
     for (int y = 0; y < H && ordered; ++y)
         for (int x = 1; x < W; ++x)
@@ -202,7 +181,7 @@ static bool runCase(const Case& c, int W, int H)
 
 int main()
 {
-    const int W = 251, H = 37;   // odd on both axes
+    const int W = 251, H = 37;
     printf("Pixel Sort, every supported format (%dx%d, Full sort ascending)\n\n", W, H);
     for (const Case& c : kCases)
         if (!runCase(c, W, H)) ++failures;
