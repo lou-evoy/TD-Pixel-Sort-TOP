@@ -136,6 +136,8 @@ const Expect kExpected[] = {
     { "Masktop",        "TOP",    "Mask"  },
     { "Maskthreshold",  "float",  "Mask"  },
     { "Confine",        "toggle", "Mask"  },
+    { "Compop",         "menu",   "Composite" },
+    { "Compmix",        "float",  "Composite" },
     { "Version",        "string", "Version" },
 };
 const int kNumExpected = (int)(sizeof(kExpected) / sizeof(kExpected[0]));
@@ -215,6 +217,7 @@ int main()
     struct { const char* name; int n; } kMenuSizes[] = {
         { "Axis", 2 }, { "Order", 2 }, { "Sortkey", 8 }, { "Sortmode", 6 },
         { "Depthcompare", 5 }, { "Depthchannel", 8 },
+        { "Compop", 26 },
     };
     bool sizesOk = true;
     for (const auto& want : kMenuSizes)

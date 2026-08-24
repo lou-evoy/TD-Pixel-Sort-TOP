@@ -356,27 +356,42 @@ __global__ void buildKeysKernel(
     }
 }
 
-template <typename PX>
+template <pixio::Prec PREC, pixio::Sem SEM, typename PX>
 __global__ void gatherKernel(
     const typename PayloadFor<PX>::type* __restrict__ sortedVals,
-    cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, int width, int height, Axis axis)
+    cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, int width, int height, Axis axis,
+    comp::Op op, float mix)
 {
     int N = width * height;
     for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < N; r += gridDim.x * blockDim.x)
     {
         int x, y;
         lineOrderToXY(r, width, height, axis, x, y);
+
+        PX fx;
         if constexpr (sizeof(PX) <= 8)
         {
-            pixio::writePixel<PX>(outSurf, x, y, sortedVals[r]);
+            fx = sortedVals[r];
         }
         else
         {
-
             int sx, sy;
             lineOrderToXY((int)sortedVals[r], width, height, axis, sx, sy);
-            pixio::writePixel<PX>(outSurf, x, y, pixio::readPixel<PX>(inSurf, sx, sy));
+            fx = pixio::readPixel<PX>(inSurf, sx, sy);
         }
+
+        if (op != comp::Op::Off)
+        {
+            const float4 a = pixio::decode<PREC, SEM, PX>(fx);
+            const float4 b = pixio::decode<PREC, SEM, PX>(pixio::readPixel<PX>(inSurf, x, y));
+            float4 c = comp::blend(op, a, b, x, y);
+            c.x = b.x + (c.x - b.x) * mix;
+            c.y = b.y + (c.y - b.y) * mix;
+            c.z = b.z + (c.z - b.z) * mix;
+            c.w = b.w + (c.w - b.w) * mix;
+            fx = pixio::encode<PREC, SEM, PX>(c);
+        }
+        pixio::writePixel<PX>(outSurf, x, y, fx);
     }
 }
 
@@ -514,7 +529,7 @@ struct Bufs
     size_t    cubTempBytes;
 };
 
-template <typename PX, typename SK, typename K, bool HAS_RUN>
+template <pixio::Prec PREC, pixio::Sem SEM, typename PX, typename SK, typename K, bool HAS_RUN>
 static cudaError_t
 runPipeline(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& p,
             const Bufs& b, int grid, int BS, int fieldBits, int endBit,
@@ -538,8 +553,9 @@ runPipeline(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Param
         (K*)b.keys, (K*)b.keysAlt, (PayloadT*)b.vals, (PayloadT*)b.valsAlt,
         N, 0, endBit, stream), outError);
 
-    gatherKernel<PX><<<grid, BS, 0, stream>>>(
-        (const PayloadT*)b.valsAlt, inSurf, outSurf, W_, H_, p.axis);
+    gatherKernel<PREC, SEM, PX><<<grid, BS, 0, stream>>>(
+        (const PayloadT*)b.valsAlt, inSurf, outSurf, W_, H_, p.axis,
+        p.compositeOp, p.compositeMix);
     PS_CUDA_CHECK_LAUNCH(outError);
     return cudaSuccess;
 }
@@ -621,15 +637,15 @@ runTyped(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& 
     if (endBit <= 32)
     {
         if (hasRun)
-            return runPipeline<PX, SK, uint32_t, true>(inSurf, outSurf, p, b, grid, BS,
+            return runPipeline<PREC, SEM, PX, SK, uint32_t, true>(inSurf, outSurf, p, b, grid, BS,
                 fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
-        return runPipeline<PX, SK, uint32_t, false>(inSurf, outSurf, p, b, grid, BS,
+        return runPipeline<PREC, SEM, PX, SK, uint32_t, false>(inSurf, outSurf, p, b, grid, BS,
             fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
     }
     if (hasRun)
-        return runPipeline<PX, SK, unsigned long long, true>(inSurf, outSurf, p, b, grid, BS,
+        return runPipeline<PREC, SEM, PX, SK, unsigned long long, true>(inSurf, outSurf, p, b, grid, BS,
             fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
-    return runPipeline<PX, SK, unsigned long long, false>(inSurf, outSurf, p, b, grid, BS,
+    return runPipeline<PREC, SEM, PX, SK, unsigned long long, false>(inSurf, outSurf, p, b, grid, BS,
         fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
 }
 
