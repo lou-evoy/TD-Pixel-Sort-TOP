@@ -236,36 +236,46 @@ __global__ void ingestKernel(
     }
 }
 
-__global__ void lineFirstRegionKernel(
-    const uint8_t* __restrict__ flags, int L, int M, uint32_t* __restrict__ lineFirst)
+__global__ void lineBoundKernel(
+    const uint8_t* __restrict__ flags, int L, int M, bool asc,
+    uint32_t* __restrict__ bound)
 {
     int line = blockIdx.x;
     if (line >= M) return;
 
-    __shared__ uint32_t sFirst;
-    if (threadIdx.x == 0) sFirst = 0xffffffffu;
+    __shared__ uint32_t sBound;
+    if (threadIdx.x == 0) sBound = asc ? 0xffffffffu : 0u;
     __syncthreads();
 
-    uint32_t local = 0xffffffffu;
     const uint8_t both = (uint8_t)(FLAG_DEPTH | FLAG_MASK);
-    for (int pos = threadIdx.x; pos < L; pos += blockDim.x)
+    if (asc)
     {
-        if ((flags[(size_t)line * L + pos] & both) == both) { local = (uint32_t)pos; break; }
+        uint32_t local = 0xffffffffu;
+        for (int pos = threadIdx.x; pos < L; pos += blockDim.x)
+            if ((flags[(size_t)line * L + pos] & both) == both) { local = (uint32_t)pos; break; }
+        atomicMin(&sBound, local);
     }
-    atomicMin(&sFirst, local);
+    else
+    {
+        uint32_t local = 0u;
+        for (int pos = L - 1 - threadIdx.x; pos >= 0; pos -= blockDim.x)
+            if ((flags[(size_t)line * L + pos] & both) == both)
+            { local = (uint32_t)pos + 1u; break; }
+        atomicMax(&sBound, local);
+    }
     __syncthreads();
 
     if (threadIdx.x == 0)
-        lineFirst[line] = (sFirst == 0xffffffffu) ? (uint32_t)L : sFirst;
+        bound[line] = (asc && sBound == 0xffffffffu) ? (uint32_t)L : sBound;
 }
 
 static __device__ __forceinline__ bool effectiveSortable(
-    uint8_t f, int pos, int line, const uint32_t* __restrict__ lineFirst)
+    uint8_t f, int pos, int line, const uint32_t* __restrict__ bound, bool asc)
 {
     if (!(f & FLAG_ELIGIBLE)) return false;
     if (!(f & FLAG_DEPTH))    return false;
-    if (lineFirst == nullptr) return (f & FLAG_MASK) != 0u;
-    return (uint32_t)pos >= lineFirst[line];
+    if (bound == nullptr) return (f & FLAG_MASK) != 0u;
+    return asc ? ((uint32_t)pos >= bound[line]) : ((uint32_t)pos < bound[line]);
 }
 
 template <typename S>
@@ -273,7 +283,7 @@ __global__ void buildScanKernel(
     const uint8_t* __restrict__ flags, const S* __restrict__ skey,
     int width, int height, Axis axis, Mode mode, uint32_t seedU32,
     uint32_t breakProbU32, uint32_t edgeThresh,
-    const uint32_t* __restrict__ lineFirst, uint32_t* __restrict__ scan)
+    const uint32_t* __restrict__ bound, bool asc, uint32_t* __restrict__ scan)
 {
     int N = width * height;
     int L = (axis == Axis::Horizontal) ? width : height;
@@ -281,8 +291,9 @@ __global__ void buildScanKernel(
     {
         int line = k / L;
         int pos  = k - line * L;
-        bool thisSortable = effectiveSortable(flags[k], pos, line, lineFirst);
-        bool prevSortable = (pos > 0) && effectiveSortable(flags[k - 1], pos - 1, line, lineFirst);
+        bool thisSortable = effectiveSortable(flags[k], pos, line, bound, asc);
+        bool prevSortable =
+            (pos > 0) && effectiveSortable(flags[k - 1], pos - 1, line, bound, asc);
         bool reset = (pos == 0) || !thisSortable || !prevSortable;
 
         if (!reset)
@@ -343,8 +354,10 @@ __global__ void buildKeysKernel(
             uint32_t blockStart;
             if (lineFirstAnalytic)
             {
-                const uint32_t lf = lineFirstAnalytic[line];
-                blockStart = ((uint32_t)pos >= lf) ? lf : (uint32_t)pos;
+                const uint32_t b = lineFirstAnalytic[line];
+                blockStart = (order == Order::Ascending)
+                    ? (((uint32_t)pos >= b) ? b : (uint32_t)pos)
+                    : (((uint32_t)pos <  b) ? 0u : (uint32_t)pos);
             }
             else
             {
@@ -590,7 +603,8 @@ runTyped(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& 
     const uint32_t* lineFirstForScan = nullptr;
     if (maskActive && !p.confine)
     {
-        lineFirstRegionKernel<<<M, 256, 0, stream>>>(b.flags, L, M, b.lineFirst);
+        lineBoundKernel<<<M, 256, 0, stream>>>(
+            b.flags, L, M, p.order == Order::Ascending, b.lineFirst);
         PS_CUDA_CHECK_LAUNCH(outError);
         lineFirstForScan = b.lineFirst;
     }
@@ -600,7 +614,8 @@ runTyped(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& 
     {
         buildScanKernel<SK><<<grid, BS, 0, stream>>>(
             b.flags, (const SK*)b.skey, W_, H_, p.axis, p.mode, seedU32,
-            breakProbU32, edgeThresh, lineFirstForScan, b.scan);
+            breakProbU32, edgeThresh, lineFirstForScan,
+            p.order == Order::Ascending, b.scan);
         PS_CUDA_CHECK_LAUNCH(outError);
 
         size_t tempBytes = b.cubTempBytes;
