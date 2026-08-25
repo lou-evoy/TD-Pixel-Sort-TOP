@@ -326,7 +326,7 @@ __global__ void buildKeysKernel(
     const S* __restrict__ skey, const uint32_t* __restrict__ scan,
     int width, int height, Axis axis, Order order, Mode mode, float amount,
     float posScale, int fieldBits, int shiftRun, int shiftLine,
-    const uint32_t* __restrict__ lineFirstAnalytic, K* __restrict__ keys)
+    const uint32_t* __restrict__ lineBound, K* __restrict__ keys)
 {
     int N = width * height;
     int L = (axis == Axis::Horizontal) ? width : height;
@@ -352,9 +352,9 @@ __global__ void buildKeysKernel(
         {
 
             uint32_t blockStart;
-            if (lineFirstAnalytic)
+            if (lineBound)
             {
-                const uint32_t b = lineFirstAnalytic[line];
+                const uint32_t b = lineBound[line];
                 blockStart = (order == Order::Ascending)
                     ? (((uint32_t)pos >= b) ? b : (uint32_t)pos)
                     : (((uint32_t)pos <  b) ? 0u : (uint32_t)pos);
@@ -518,7 +518,7 @@ struct Bufs
     void*     skey;
     uint8_t*  flags;
     uint32_t* scan;
-    uint32_t* lineFirst;
+    uint32_t* lineBound;
     void*     keys;
     void*     keysAlt;
     void*     vals;
@@ -531,7 +531,7 @@ template <typename PX, typename SK, typename K, bool HAS_RUN>
 static cudaError_t
 runPipeline(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& p,
             const Bufs& b, int grid, int BS, int fieldBits, int endBit,
-            int shiftRun, int shiftLine, const uint32_t* lineFirstAnalytic,
+            int shiftRun, int shiftLine, const uint32_t* lineBound,
             const uint32_t* scanForKeys, cudaStream_t stream, const char** outError)
 {
     using PayloadT = typename PayloadFor<PX>::type;
@@ -542,7 +542,7 @@ runPipeline(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Param
 
     buildKeysKernel<SK, K, HAS_RUN><<<grid, BS, 0, stream>>>(
         (const SK*)b.skey, scanForKeys, W_, H_, p.axis, p.order, p.mode, amount,
-        posScale, fieldBits, shiftRun, shiftLine, lineFirstAnalytic, (K*)b.keys);
+        posScale, fieldBits, shiftRun, shiftLine, lineBound, (K*)b.keys);
     PS_CUDA_CHECK_LAUNCH(outError);
 
     size_t tempBytes = b.cubTempBytes;
@@ -600,13 +600,13 @@ runTyped(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& 
         (PayloadT*)b.vals, (SK*)b.skey, b.flags);
     PS_CUDA_CHECK_LAUNCH(outError);
 
-    const uint32_t* lineFirstForScan = nullptr;
+    const uint32_t* boundForScan = nullptr;
     if (maskActive && !p.confine)
     {
         lineBoundKernel<<<M, 256, 0, stream>>>(
-            b.flags, L, M, p.order == Order::Ascending, b.lineFirst);
+            b.flags, L, M, p.order == Order::Ascending, b.lineBound);
         PS_CUDA_CHECK_LAUNCH(outError);
-        lineFirstForScan = b.lineFirst;
+        boundForScan = b.lineBound;
     }
 
     const uint32_t* scanForKeys = nullptr;
@@ -614,7 +614,7 @@ runTyped(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& 
     {
         buildScanKernel<SK><<<grid, BS, 0, stream>>>(
             b.flags, (const SK*)b.skey, W_, H_, p.axis, p.mode, seedU32,
-            breakProbU32, edgeThresh, lineFirstForScan,
+            breakProbU32, edgeThresh, boundForScan,
             p.order == Order::Ascending, b.scan);
         PS_CUDA_CHECK_LAUNCH(outError);
 
@@ -631,21 +631,21 @@ runTyped(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& 
     const int shiftRun  = SHIFT_KEY + fieldBits;
     const int shiftLine = hasRun ? (shiftRun + bitsFor(L)) : shiftRun;
     const int endBit    = shiftLine + bitsFor(M);
-    const uint32_t* lfa = analyticBlockStart ? b.lineFirst : nullptr;
+    const uint32_t* boundAnalytic = analyticBlockStart ? b.lineBound : nullptr;
 
     if (endBit <= 32)
     {
         if (hasRun)
             return runPipeline<PX, SK, uint32_t, true>(inSurf, outSurf, p, b, grid, BS,
-                fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
+                fieldBits, endBit, shiftRun, shiftLine, boundAnalytic, scanForKeys, stream, outError);
         return runPipeline<PX, SK, uint32_t, false>(inSurf, outSurf, p, b, grid, BS,
-            fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
+            fieldBits, endBit, shiftRun, shiftLine, boundAnalytic, scanForKeys, stream, outError);
     }
     if (hasRun)
         return runPipeline<PX, SK, unsigned long long, true>(inSurf, outSurf, p, b, grid, BS,
-            fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
+            fieldBits, endBit, shiftRun, shiftLine, boundAnalytic, scanForKeys, stream, outError);
     return runPipeline<PX, SK, unsigned long long, false>(inSurf, outSurf, p, b, grid, BS,
-        fieldBits, endBit, shiftRun, shiftLine, lfa, scanForKeys, stream, outError);
+        fieldBits, endBit, shiftRun, shiftLine, boundAnalytic, scanForKeys, stream, outError);
 }
 
 template <pixio::Prec PREC, pixio::Sem SEM, typename PX>
