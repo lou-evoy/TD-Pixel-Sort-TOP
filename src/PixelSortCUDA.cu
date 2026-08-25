@@ -151,9 +151,9 @@ storedIndex(Channel chan, pixio::Sem sem)
 }
 
 static inline int
-fieldBitsFor(const pixio::Format& f, Channel chan, Mode mode)
+fieldBitsFor(const pixio::Format& f, Channel chan, Mode mode, bool driver)
 {
-    if (mode == Mode::Melt) return BITS_KEY;
+    if (mode == Mode::Melt || driver) return BITS_KEY;
     if (f.prec == pixio::Prec::U8)
         return (storedIndex(chan, f.sem) >= 0) ? 8 : BITS_KEY;
     return (storedIndex(chan, f.sem) >= 0) ? pixio::exactChanBits(f.prec) : 32;
@@ -168,9 +168,9 @@ fieldMask(int fieldBits)
 template <pixio::Prec PREC, typename PX>
 static __device__ __forceinline__ uint32_t
 orderField(PX w, Channel chan, int storedIdx, Mode mode,
-           int fieldBits, float4 rgba, uint32_t kq16)
+           int fieldBits, float4 rgba, uint32_t kq16, bool driver)
 {
-    if (mode == Mode::Melt) return kq16;
+    if (mode == Mode::Melt || driver) return kq16;
     if constexpr (PREC == pixio::Prec::U8)
     {
         (void)w; (void)storedIdx; (void)chan; (void)rgba;
@@ -200,6 +200,7 @@ __global__ void ingestKernel(
     auxtex::AuxTex depthTex, DepthCompare depthCmp, Channel depthChan,
     float depthValue, float depthTol, float depthMin, float depthMax,
     auxtex::AuxTex maskTex, float maskThreshold,
+    auxtex::AuxTex driverTex, float driverMix,
     typename PayloadFor<PX>::type* __restrict__ vals,
     SK* __restrict__ skey, uint8_t* __restrict__ flags)
 {
@@ -217,8 +218,16 @@ __global__ void ingestKernel(
         float4 rgba = pixio::decode<PREC, SEM, PX>(w);
 
         float sv = fminf(fmaxf(channelValue(rgba, sortKey), 0.0f), 1.0f);
+        const bool driver = (driverTex.tex != 0);
+        if (driver)
+        {
+            const float dv = fminf(fmaxf(channelValue(
+                auxtex::auxSample(driverTex, x, y, width, height), sortKey), 0.0f), 1.0f);
+            sv = sv + (dv - sv) * driverMix;
+        }
         uint32_t kq = (uint32_t)(sv * (float)KEY_QUANT_MAX + 0.5f);
-        skey[k] = (SK)orderField<PREC, PX>(w, sortKey, storedIdx, mode, fieldBits, rgba, kq);
+        skey[k] = (SK)orderField<PREC, PX>(
+            w, sortKey, storedIdx, mode, fieldBits, rgba, kq, driver);
 
         bool s = true;
         if (mode == Mode::RevealDark)        s = (kq <= revealThresh);
@@ -597,6 +606,7 @@ runTyped(cudaSurfaceObject_t inSurf, cudaSurfaceObject_t outSurf, const Params& 
         p.depthTex, p.depthCompare, p.depthChannel,
         p.depthValue, p.depthTol, p.depthMin, p.depthMax,
         p.maskTex, p.maskThreshold,
+        p.driverTex, p.driverMix,
         (PayloadT*)b.vals, (SK*)b.skey, b.flags);
     PS_CUDA_CHECK_LAUNCH(outError);
 
@@ -705,7 +715,8 @@ cudaError_t PixelSorter::process(
         return cudaSuccess;
     }
 
-    const int fieldBits = fieldBitsFor(p.fmt, p.sortKey, p.mode);
+    const int fieldBits =
+        fieldBitsFor(p.fmt, p.sortKey, p.mode, p.driverTex.tex != 0);
     const int skeyBytes = (fieldBits <= 16) ? 2 : 4;
     const int valBytes  = (px <= 8) ? px : (int)sizeof(uint32_t);
 

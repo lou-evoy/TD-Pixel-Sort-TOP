@@ -81,6 +81,8 @@ struct Params
 
     auxtex::AuxTex depthTex;
     auxtex::AuxTex maskTex;
+    auxtex::AuxTex driverTex;
+    float          driverMix = 1.0f;
 
     pixio::Format fmt;
 
