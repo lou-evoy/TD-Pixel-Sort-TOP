@@ -1,0 +1,61 @@
+full key=Lum axis=0 order=0                    c365ed0ed834d24e
+full key=Lum axis=0 order=1                    bdd87cf30c8aac7a
+full key=Lum axis=1 order=0                    f230d39e8820b2d6
+full key=Lum axis=1 order=1                    b27ea7572d4c36c2
+full key=Hue axis=0 order=0                    32012cedb11af812
+full key=Hue axis=0 order=1                    eb53f85adc836d62
+full key=Hue axis=1 order=0                    6d4a4f5fcdbc42c2
+full key=Hue axis=1 order=1                    7f47737fb75ffdd2
+full key=Sat axis=0 order=0                    0c3cacd7e324b78e
+full key=Sat axis=0 order=1                    95cac395cd491f86
+full key=Sat axis=1 order=0                    12c1ef3eea334672
+full key=Sat axis=1 order=1                    db7267ab5f6471fe
+full key=Val axis=0 order=0                    01712ffc6eecf9be
+full key=Val axis=0 order=1                    4c7d914f5d1c690a
+full key=Val axis=1 order=0                    10b2566791004a52
+full key=Val axis=1 order=1                    1827557b8851dfaa
+full key=Red axis=0 order=0                    bdc1ddf9c49d7d42
+full key=Red axis=0 order=1                    83a1e86fd6d7e5d6
+full key=Red axis=1 order=0                    39547f2ef6d5dc4e
+full key=Red axis=1 order=1                    e79b00f1504f8612
+full key=Grn axis=0 order=0                    ccca0803cc18c932
+full key=Grn axis=0 order=1                    d9d2786cac073896
+full key=Grn axis=1 order=0                    c288ef4a1e76f5a2
+full key=Grn axis=1 order=1                    7cbbf65312f2d51a
+full key=Blu axis=0 order=0                    d842843b96fe71b2
+full key=Blu axis=0 order=1                    7f87adb8ccc7ad16
+full key=Blu axis=1 order=0                    385f9fdf85534146
+full key=Blu axis=1 order=1                    5e3098084a8825fa
+full key=Alp axis=0 order=0                    2dad1cc533fd42d6
+full key=Alp axis=0 order=1                    9ec6dfdd3e400da2
+full key=Alp axis=1 order=0                    638f3d234112205a
+full key=Alp axis=1 order=1                    d53449197b17d68e
+mode=Full amount=0.00                          c365ed0ed834d24e
+mode=Full amount=0.37                          c365ed0ed834d24e
+mode=Full amount=1.00                          c365ed0ed834d24e
+mode=RevDark amount=0.00                       0b01758df415c96a
+mode=RevDark amount=0.37                       3a0380c515a058b2
+mode=RevDark amount=1.00                       c365ed0ed834d24e
+mode=RevBright amount=0.00                     0b01758df415c96a
+mode=RevBright amount=0.37                     a4533e43c01f6776
+mode=RevBright amount=1.00                     c365ed0ed834d24e
+mode=Random amount=0.00                        0b01758df415c96a
+mode=Random amount=0.37                        69116bd7e0d7f5ee
+mode=Random amount=1.00                        c365ed0ed834d24e
+mode=Edges amount=0.00                         0b01758df415c96a
+mode=Edges amount=0.37                         ff4d2b4eefca165e
+mode=Edges amount=1.00                         c365ed0ed834d24e
+mode=Melt amount=0.00                          0b01758df415c96a
+mode=Melt amount=0.37                          d6de3f272897bb8a
+mode=Melt amount=1.00                          c365ed0ed834d24e
+region mode=Full confine=0                     536521507f3eea7a
+region mode=RevDark confine=1                  567912dcbf156392
+region mode=RevBright confine=0                410eff89bfe1b92a
+region mode=Random confine=1                   e6aad18d3a78688e
+region mode=Edges confine=0                    695b086ebe725af2
+region mode=Melt confine=1                     19c2318ccef6c1fa
+bgra vertical desc edges                       470e4a42a715658e
+depth cmp=Less                                 054abe3ed6c08a92
+depth cmp=Greater                              bc98bb260f093ac6
+depth cmp=Equal                                3463685c66ef8dfa
+depth cmp=Range                                bbc453bb94c3f29a
